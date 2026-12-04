@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ class VaultbeatCloudError(RuntimeError):
 
 
 class VaultbeatTrialExpiredError(VaultbeatCloudError):
-    """The 3-day Pro trial has ended; this server can no longer read or write.
+    """The Pro trial has ended; this server can no longer read or write.
 
     Its own type rather than a generic HTTP 403 for one reason: this is the only
     failure in the whole client that is not a malfunction. Nothing is broken,
@@ -61,10 +61,10 @@ class VaultbeatTrialExpiredError(VaultbeatCloudError):
         # 23 still holds), so the highest-intent moment this product ever
         # produces carries everything needed to act on it.
         super().__init__(
-            f"Your 3-day Vaultbeat Pro trial ended{when}. "
-            "To restore access: open the Vaultbeat app on your iPhone → "
-            "Settings → Membership, and pick a Pro plan ($9.99/month, "
-            "$29.99/year, or $74.99 once, forever). Nothing was deleted — "
+            f"Your Vaultbeat Pro trial ended{when}. "
+            "To restore access: open the Vaultbeat app on your iPhone -> "
+            "Settings -> Membership, and pick a Pro plan ($9.99/month, "
+            "$29.99/year, or $74.99 once, forever). Nothing was deleted - "
             "your health data is still encrypted in your account and "
             "reappears the moment Pro is active."
         )
@@ -110,11 +110,11 @@ class VaultbeatRecordNotAgentWritableError(VaultbeatCloudError):
     #: `encrypted_blob_envelopes`) and how each is said. Only these are kept:
     #: the list arrives from the server, and an unknown entry used to be printed
     #: as itself — server text in the agent's context (review R5, 2026-10-03).
-    _WHO = {
+    _WHO: ClassVar[dict[str, str]] = {
         "partner_user": "your partner",
         # Not "likely your partner's": the app re-seals records for EVERY server
         # the owner has, so the commoner case is their own second machine (#79).
-        "mcp_server": "another AI server — one of yours, or your partner's",
+        "mcp_server": "another AI server - one of yours, or your partner's",
     }
 
     def __init__(self, uncoverable_kinds: list[str] | None = None) -> None:
@@ -123,7 +123,7 @@ class VaultbeatRecordNotAgentWritableError(VaultbeatCloudError):
         audience = f" ({', '.join(named)})" if named else ""
         super().__init__(
             "This day is already shared with a recipient this server cannot "
-            f"re-encrypt for{audience}, so it cannot be rewritten from here — "
+            f"re-encrypt for{audience}, so it cannot be rewritten from here - "
             "doing so would leave them unable to read it. "
             "Edit this day in the Vaultbeat iOS app instead; the app can seal "
             "for every recipient."
@@ -156,10 +156,10 @@ class VaultbeatWeightNeedsAppleHealthError(VaultbeatCloudError):
             "Nothing was saved. A weight in Vaultbeat lives in Apple Health, and none of "
             "this account's iPhones is set up to put one your AI records there. Ask the "
             "person to open the Vaultbeat app: in the MCP tab, turn on \"Allow AI to "
-            "update Apple Health\"; if it is already on, open Settings → Health data "
+            "update Apple Health\"; if it is already on, open Settings -> Health data "
             "access and allow Weight when iOS asks. If they declined Weight before, it "
-            "is turned on in the Health app → profile picture → Privacy → Apps → "
-            "Vaultbeat. Then log the weight again — retrying before that gets the same answer.",
+            "is turned on in the Health app -> profile picture -> Privacy -> Apps -> "
+            "Vaultbeat. Then log the weight again - retrying before that gets the same answer.",
             status_code=409,
             code="weight_needs_apple_health",
         )
@@ -186,7 +186,7 @@ class VaultbeatUnsupportedMetricError(VaultbeatCloudError):
         self.allowed = allowed or []
         super().__init__(
             f"Server does not support metric_type={metric_type!r}. "
-            "The Vaultbeat cloud function is older than this MCP server — "
+            "The Vaultbeat cloud function is older than this MCP server - "
             "other data types are unaffected."
         )
 
@@ -401,7 +401,7 @@ class VaultbeatCloudClient:
         headers: dict[str, str] | None = None,
         params: dict[str, str] | None = None,
         json: Any | None = None,
-    ) -> "httpx.Response":
+    ) -> httpx.Response:
         """One HTTP call with transient-failure retries.
 
         Retries (up to MAX_TRANSIENT_RETRIES, linear backoff):
@@ -846,7 +846,7 @@ class VaultbeatCloudClient:
         )
 
     @staticmethod
-    def _decode_response(response: "httpx.Response") -> dict[str, Any]:
+    def _decode_response(response: httpx.Response) -> dict[str, Any]:
         try:
             payload = response.json()
         except ValueError as error:

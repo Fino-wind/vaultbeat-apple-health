@@ -17,8 +17,11 @@ from typing import Any
 
 import mcp.types as mcp_types
 import pytest
+from mcp import Client
+from mcp.server.mcpserver import MCPServer
 
 import vaultbeat_mcp_local.demo as demo_module
+from vaultbeat_mcp_local.mcp_server import run_mcp_server
 from vaultbeat_mcp_local.prompts import (
     ABSENCE,
     DEMO_PREFIX,
@@ -26,11 +29,6 @@ from vaultbeat_mcp_local.prompts import (
     STYLE,
     render_prompt,
 )
-
-from mcp import Client
-from mcp.server.mcpserver import MCPServer
-
-from vaultbeat_mcp_local.mcp_server import run_mcp_server
 from vaultbeat_mcp_local.store import ConfigStore
 
 
@@ -103,7 +101,7 @@ def test_prompts_never_name_a_tool_that_does_not_exist() -> None:
     """
 
     source = Path(__file__).resolve().parents[1] / "src" / "vaultbeat_mcp_local" / "mcp_server.py"
-    defined = set(re.findall(r"^    (?:async )?def ([a-z0-9_]+)\(", source.read_text(), re.M))
+    defined = set(re.findall(r"^    (?:async )?def ([a-z0-9_]+)\(", source.read_text(), re.MULTILINE))
 
     for prompt in PROMPTS:
         for referenced in re.findall(r"`((?:get|log|vaultbeat)_[a-z0-9_]+)`", prompt.template):

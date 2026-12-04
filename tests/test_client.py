@@ -4,7 +4,6 @@ import httpx
 
 from vaultbeat_mcp_local.client import VaultbeatCloudClient
 
-
 # Why these exist: the read budget went 20s -> 90s on 2026-07-27 because Supabase
 # edge cold starts measure 20-63s and the heaviest call (`sync`) is the first one
 # the cold-backup script makes — it failed three consecutive runs before anyone
@@ -153,5 +152,5 @@ def test_a_refused_weight_names_the_switch_and_says_nothing_was_saved() -> None:
     assert "Allow AI to update Apple Health" in message
     # The switch already on but Weight never asked: the Health app has no row to
     # turn on yet, so the sentence must also name where the app asks (2026-10-07).
-    assert "Settings → Health data access" in message
+    assert "Settings -> Health data access" in message
     assert caught.value.code == "weight_needs_apple_health" and caught.value.status_code == 409

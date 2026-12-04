@@ -44,9 +44,9 @@ import re
 import sys
 import threading
 import time
-from datetime import datetime, timezone
-from collections.abc import Mapping
-from typing import Any, Callable
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from vaultbeat_mcp_local import __version__
 
@@ -136,7 +136,7 @@ class _Sender:
             return
         try:
             self._post(batch)
-        except Exception:  # noqa: BLE001 — observation must never break the server
+        except Exception:  # noqa: BLE001, S110 — observation must never break the server
             pass
 
     def _run(self) -> None:
@@ -238,7 +238,7 @@ class Telemetry:
             {
                 "event": event,
                 "distinct_id": distinct_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
                 "properties": {**self._base, **properties},
             }
         )
@@ -265,7 +265,7 @@ def _client_properties(ctx: Any) -> dict[str, Any]:
     props: dict[str, Any] = {}
     try:
         props["protocol_version"] = str(ctx.protocol_version)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110 — best-effort property probe
         pass
     name = version = None
     try:
@@ -277,7 +277,7 @@ def _client_properties(ctx: Any) -> dict[str, Any]:
             info = getattr(params, "client_info", None) if params is not None else None
             if info is not None:
                 name, version = getattr(info, "name", None), getattr(info, "version", None)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001, S110 — best-effort property probe
         pass
     if name:
         props["client_name"] = str(name)[:64]

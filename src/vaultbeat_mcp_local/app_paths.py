@@ -6,20 +6,18 @@ a new MCP tab in 1.2.9 (GitHub #22), and 39 sentences across the app, this packa
 and the website kept pointing at the old place (GitHub #41); a path written out
 in fourteen places drifts fourteen ways.
 
-Each path names BOTH layouts because this package does not know which app
-version the person has: 1.2.8 and 1.2.9 are installed side by side for as long
-as people take to update. Drop the parenthesised legacy half once 1.2.8 is gone
-from the field — `scripts/ci/check_stale_ui_paths.py` only accepts the old
-section name on a line that also says "1.2.8".
+The parenthesised 1.2.8 dual-layout wording was retired on 2026-12-04 once
+PostHog confirmed zero active 1.2.8 devices (last seen 2026-10-06).
+`scripts/ci/check_stale_ui_paths.py` forbids the removed "Data & AI" section
+name and generic "in Settings" pointers to MCP-tab controls across both the app
+and all external surfaces.
 """
 
 from __future__ import annotations
 
-_LEGACY = "app 1.2.8 and earlier: Settings → Data & AI"
-
-CONNECT_SERVER = f"the MCP tab → Connect an AI server ({_LEGACY})"
-AUTHORIZED_SERVERS = f"the MCP tab → Authorized AI Servers ({_LEGACY})"
-RESYNC = f"the MCP tab → 'Re-sync all health data to AI' ({_LEGACY})"
+CONNECT_SERVER = "the MCP tab -> Connect an AI server"
+AUTHORIZED_SERVERS = "the MCP tab -> Authorized AI Servers"
+RESYNC = "the MCP tab -> 'Re-sync all health data to AI'"
 # The one row that did not move to the MCP tab: it repairs HealthKit
 # permissions, which every user needs with or without an AI.
-HEALTH_ACCESS = f"Settings → 'Health data access' ({_LEGACY} → 'Apple Health access')"
+HEALTH_ACCESS = "Settings -> 'Health data access'"

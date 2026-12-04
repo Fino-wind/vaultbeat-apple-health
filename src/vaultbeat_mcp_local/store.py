@@ -14,7 +14,6 @@ import keyring
 from vaultbeat_mcp_local.app_paths import CONNECT_SERVER
 from vaultbeat_mcp_local.crypto import generate_x25519_keypair, public_key_from_private
 
-
 # Our own domain since 2026-10 (GitHub #28): it forwards to the backend, so the
 # backend can move without another release of this package.
 DEFAULT_API_BASE_URL = "https://api.vaultbeat.app/functions/v1"
@@ -48,12 +47,12 @@ APP_STORE_URL = "https://apps.apple.com/app/id6759241985"
 # Every word here is client-side (Anti-pattern 23) — nothing is echoed from
 # any server.
 PAIRING_GUIDANCE = (
-    "Pairing needs the free Vaultbeat iOS app on an iPhone — the app is where "
+    "Pairing needs the free Vaultbeat iOS app on an iPhone - the app is where "
     "the health data comes from, and scanning a QR code with it is the only "
     f"way to authorize this server. Install it from {APP_STORE_URL}, then run "
     "`uvx vaultbeat-apple-health@latest bind` in a real terminal and scan the QR it "
     f"prints (in the app: {CONNECT_SERVER}). An agent "
-    "without a terminal should hand the user that command to run themselves — "
+    "without a terminal should hand the user that command to run themselves - "
     "pairing is a one-time setup step, not something done from chat. No iPhone "
     "or no app yet? Restart "
     "this MCP server with VAULTBEAT_DEMO=1 in its environment (CLI flag: "
@@ -230,7 +229,7 @@ def _keyring_env_hint() -> str:
         "file fallback does not already do, and it hides a keyring you may be\n"
         "able to reach by fixing the two variables above.\n"
         f"({PRIVATE_KEY_ENV} also works, but only if you already hold the key from\n"
-        "systemd-creds, a vault or a KMS — there is no command that prints it.)"
+        "systemd-creds, a vault or a KMS - there is no command that prints it.)"
     )
 
 
@@ -251,18 +250,14 @@ def _key_lookup_diagnosis(config_path: Path) -> str:
     lines: list[str] = []
     keyring_is_a_dead_end = False
 
-    injected = ""
-    try:
-        injected = os.getenv(PRIVATE_KEY_ENV, "").strip()
-    except Exception:  # pragma: no cover - os.getenv does not raise in practice
-        pass
+    injected = (os.getenv(PRIVATE_KEY_ENV) or "").strip()
     lines.append(
         f"  {PRIVATE_KEY_ENV}: {'set' if injected else 'not set'}"
     )
 
     try:
         backend = type(keyring.get_keyring()).__name__
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a broken backend is a diagnosis, not a crash
         backend = f"could not be determined ({type(exc).__name__})"
     try:
         stored = keyring.get_password(_KEYCHAIN_SERVICE, _keychain_username(config_path))
@@ -271,7 +266,7 @@ def _key_lookup_diagnosis(config_path: Path) -> str:
         else:
             lines.append(f"  system keyring [{backend}]: no entry for this config path")
             keyring_is_a_dead_end = True
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - report the unreachable backend and move on
         lines.append(f"  system keyring [{backend}]: unreachable ({type(exc).__name__})")
         keyring_is_a_dead_end = True
 
@@ -280,7 +275,7 @@ def _key_lookup_diagnosis(config_path: Path) -> str:
         lines.append(
             f"  {identity_path}: {'present' if identity_path.is_file() else 'not found'}"
         )
-    except Exception as exc:  # pragma: no cover - path arithmetic does not raise
+    except Exception as exc:  # noqa: BLE001 - a diagnosis must not raise its own error
         lines.append(f"  identity.key: could not be checked ({type(exc).__name__})")
 
     report = "The private key was looked for in all three of its locations:\n" + "\n".join(lines)
@@ -323,7 +318,7 @@ def _keychain_store(config_path: Path, private_key_base64: str) -> None:
         logger.warning(
             "The keyring backend accepted the private key but did not store it "
             "(read-back returned nothing, or a different value). Falling back to a "
-            "0600 file — this is what the null backend does."
+            "0600 file - this is what the null backend does."
         )
     except Exception as exc:
         if not _keyring_unavailable(exc):
@@ -426,7 +421,7 @@ class ConfigStore:
                 f"Config at {self.path} exists, but its private key could not be read.\n"
                 f"{_key_lookup_diagnosis(self.path)}\n\n"
                 f"DO NOT DELETE {self.path} to start over. The private key is not "
-                "stored in it, so deleting it does not clear a bad key — it mints a "
+                "stored in it, so deleting it does not clear a bad key - it mints a "
                 "NEW identity, and every record already encrypted for the old one "
                 "becomes permanently unreadable."
             )
@@ -452,7 +447,7 @@ class ConfigStore:
         if stored_public_key and stored_public_key != derived_public_key:
             raise ConfigError(
                 f"The public key recorded in {self.path} does not match the private "
-                "key currently in use — they belong to two different identities, so "
+                "key currently in use - they belong to two different identities, so "
                 "nothing sealed for either one can be decrypted reliably.\n"
                 f"{_key_lookup_diagnosis(self.path)}\n\n"
                 "This usually means a second identity was created while the first "
@@ -464,8 +459,8 @@ class ConfigStore:
                 "The public key is re-derived from the private key whenever the "
                 "stored one is absent, so this clears the conflict without "
                 "touching any key material.\n"
-                "⚠️ Envelopes the cloud sealed for the OTHER identity stay "
-                "unreadable — only that identity's private key can open them, and "
+                "WARNING: Envelopes the cloud sealed for the OTHER identity stay "
+                "unreadable - only that identity's private key can open them, and "
                 "this does not recover it.\n\n"
                 "If the cloud's data belongs to that other identity, find its "
                 "private key FIRST (system keyring, backups, another machine). "
@@ -564,7 +559,7 @@ class ConfigStore:
         recovered_private_key = _keychain_load(self.path)
         if recovered_private_key:
             logger.warning(
-                "Config %s is missing but its private key is still in the Keychain — "
+                "Config %s is missing but its private key is still in the Keychain - "
                 "recovering the existing identity instead of generating a new one. "
                 "Minting a new keypair here would permanently orphan every envelope "
                 "already sealed to the old public key.",

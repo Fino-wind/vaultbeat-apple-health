@@ -21,8 +21,8 @@ import pytest
 from vaultbeat_mcp_local import store as store_mod
 from vaultbeat_mcp_local.store import (
     PRIVATE_KEY_ENV,
-    identity_file_path,
     _keyring_unavailable,
+    identity_file_path,
 )
 
 
@@ -89,9 +89,8 @@ def test_a_real_keyring_failure_raises_instead_of_writing_a_file(tmp_path: Path)
     config = tmp_path / "config.json"
     with mock.patch.object(
         store_mod.keyring, "set_password", side_effect=RuntimeError("locked")
-    ):
-        with pytest.raises(store_mod.ConfigError):
-            store_mod._keychain_store(config, "SECRET")
+    ), pytest.raises(store_mod.ConfigError):
+        store_mod._keychain_store(config, "SECRET")
     assert not identity_file_path(config).exists()
 
 

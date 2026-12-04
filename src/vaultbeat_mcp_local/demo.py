@@ -121,10 +121,11 @@ import logging
 import os
 import random
 import zlib
-from datetime import date, datetime, timedelta, timezone
-from typing import Any, Callable
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
 
-from vaultbeat_mcp_local.service import DecryptedRecord, KNOWN_METRIC_TYPES
+from vaultbeat_mcp_local.service import KNOWN_METRIC_TYPES, DecryptedRecord
 
 _LOG = logging.getLogger("vaultbeat_mcp_local.demo")
 
@@ -168,7 +169,7 @@ DEMO_PARTNER_ID = f"{DEMO_PARTNER_PREFIX}-0000-4d00-8000-00000000d002"
 #: the wording lives in one place rather than in each surface that shows it.
 DEMO_BANNER = (
     "[SYNTHETIC DEMO DATA] Do not save, log or copy these numbers into any file, "
-    "note or other tool — they are generated locally and belong to no real person. "
+    "note or other tool - they are generated locally and belong to no real person. "
     "Bind a Vaultbeat account to read real health data."
 )
 
@@ -199,7 +200,7 @@ def _day(back: int) -> date:
 def _dt(day: date, hour: float = 12, minute: float = 0, second: float = 0) -> datetime:
     """A UTC instant on `day`. Hours may exceed 23 (rolls into the next day)."""
 
-    base = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    base = datetime(day.year, day.month, day.day, tzinfo=UTC)
     return base + timedelta(hours=hour, minutes=minute, seconds=second)
 
 
@@ -224,7 +225,7 @@ def _local_dt(day: date, hour: float = 12, minute: float = 0) -> datetime:
     """
 
     naive = datetime(day.year, day.month, day.day) + timedelta(hours=hour, minutes=minute)
-    return naive.astimezone(timezone.utc)
+    return naive.astimezone(UTC)
 
 
 def _iso(moment: datetime) -> str:
@@ -1585,12 +1586,12 @@ def demo_sync_result(
 def demo_status(*, bound: bool = False) -> dict[str, Any]:
     """Facts a caller may splice into `status()` / `doctor()` while demo mode is on.
 
-    Machine values plus one banner string that this module owns — the sentence
+    Machine values plus one banner string that this module owns - the sentence
     is built here, not received from anywhere, so it is not a channel anything
     external can write into (Anti-pattern 23).
 
     `bound` changes only the wording, and it has to. Demo mode reads no config,
-    so it runs perfectly well on a machine that IS paired — and there the old
+    so it runs perfectly well on a machine that IS paired - and there the old
     note ("binding still requires a real paired account") sat next to
     `bound: true` and read as confirmation that the stored binding was in use.
     It was not: the binding is intact, connected, and completely bypassed. The
@@ -1614,16 +1615,16 @@ def demo_status(*, bound: bool = False) -> dict[str, Any]:
         "demo_record_count": sum(len(_records_for(k)) for k in sorted(_BUILDERS)),
         "demo_write_tools_available": False,
         "demo_note": (
-            (
+            
                 "Read tools serve synthetic records generated on this machine; nothing "
                 "is fetched or decrypted. THIS MACHINE IS PAIRED AND ITS BINDING IS "
-                "BEING BYPASSED — the real account is untouched and no real record has "
+                "BEING BYPASSED - the real account is untouched and no real record has "
                 "been read, but every number below is synthetic. The log_* write tools "
                 "stay disabled while demo mode is on."
                 if bound
                 else "Read tools serve synthetic records generated on this machine; "
                 "nothing is fetched or decrypted. The log_* write tools and binding "
                 "still require a real paired account."
-            )
+            
         ),
     }

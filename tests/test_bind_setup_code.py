@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 
-import vaultbeat_mcp_local.cli as cli
+from vaultbeat_mcp_local import cli
 from vaultbeat_mcp_local.service import VaultbeatLocalService
 from vaultbeat_mcp_local.store import ConfigStore
 
@@ -135,7 +135,7 @@ def _run_bind(monkeypatch: Any, tmp_path: Path, *extra: str) -> _BindProbe:
     monkeypatch.setattr(cli, "_print_qr", lambda payload: probe.calls.append("qr"))
     try:
         cli.main(["--config", str(tmp_path / "config.json"), "bind", *extra])
-    except Exception:  # noqa: BLE001 - only the order of the calls above is under test
+    except Exception:  # noqa: BLE001, S110 - only the order of the calls above is under test
         pass
     return probe
 

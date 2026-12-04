@@ -1,4 +1,4 @@
-"""The 3-day trial as the CLIENT sees it: a refusal that reads like a fact of
+"""The trial as the CLIENT sees it: a refusal that reads like a fact of
 life rather than a malfunction.
 
 The failure these guard against is not a crash — it is a correct 403 arriving as
@@ -11,13 +11,13 @@ this feature's most important moment.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
 import pytest
-
 from test_service import FakeCloudClient
+
 from vaultbeat_mcp_local.client import (
     PollBindingResult,
     VaultbeatCloudClient,
@@ -117,14 +117,14 @@ def test_poll_result_carries_the_trial_deadline_and_defaults_to_none() -> None:
 #
 # The failure these guard against: the trial's entire agent-side visibility used
 # to be one line that scrolled past in the bind terminal, so the FIRST notice a
-# server-first user got was a mid-conversation 403 on day 4. The snapshot below
+# server-first user got was a mid-conversation 403 shortly after it ended. The snapshot below
 # is deliberately a snapshot — a purchase made in the iOS app after pairing is
 # invisible to this machine, and every sentence has to say so rather than guess.
 
 
 def _bound_with_deadline(
     tmp_path: Path, trial_ends_at: str | None
-) -> tuple[VaultbeatLocalService, "FakeCloudClient"]:
+) -> tuple[VaultbeatLocalService, FakeCloudClient]:
     cloud = FakeCloudClient()
     cloud.trial_ends_at = trial_ends_at
     service = VaultbeatLocalService(ConfigStore(tmp_path / "config.json"), cloud)
@@ -134,7 +134,7 @@ def _bound_with_deadline(
 
 
 def test_poll_once_stores_the_trial_deadline_snapshot(tmp_path: Path) -> None:
-    service, _ = _bound_with_deadline(tmp_path, "2126-08-20T09:00:00Z")
+    _service, _ = _bound_with_deadline(tmp_path, "2126-08-20T09:00:00Z")
     saved = ConfigStore(tmp_path / "config.json").load()
     assert saved is not None
     assert saved.trial_ends_at == "2126-08-20T09:00:00Z"
@@ -170,7 +170,7 @@ def _snapshot_config(trial_ends_at: str | None, *, bound: bool = True) -> LocalS
 
 
 def test_access_snapshot_counts_calendar_days_and_names_the_caveat() -> None:
-    now = datetime(2026, 8, 24, 23, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 24, 23, 0, tzinfo=UTC)
     block = VaultbeatLocalService.access_snapshot(
         _snapshot_config("2026-08-26T09:00:00Z"), now=now
     )
@@ -185,7 +185,7 @@ def test_access_snapshot_counts_calendar_days_and_names_the_caveat() -> None:
 
 
 def test_access_snapshot_says_today_on_the_last_day() -> None:
-    now = datetime(2026, 8, 26, 1, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 26, 1, 0, tzinfo=UTC)
     block = VaultbeatLocalService.access_snapshot(
         _snapshot_config("2026-08-26T09:00:00Z"), now=now
     )
@@ -199,7 +199,7 @@ def test_access_snapshot_past_deadline_makes_no_claim_about_current_access() -> 
     have purchased Pro since, which this machine cannot see. No `days_left`,
     and the note must point at the live signals (working reads / the refusal)
     rather than asserting a state."""
-    now = datetime(2026, 8, 26, 1, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 8, 26, 1, 0, tzinfo=UTC)
     block = VaultbeatLocalService.access_snapshot(
         _snapshot_config("2026-08-20T09:00:00Z"), now=now
     )
@@ -270,7 +270,7 @@ def test_doctor_reports_the_snapshot_as_an_informational_row(tmp_path: Path) -> 
 def test_read_paths_stash_the_deadline_and_note_fires_only_inside_the_last_day(
     tmp_path: Path,
 ) -> None:
-    soon = (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()
+    soon = (datetime.now(UTC) + timedelta(hours=12)).isoformat()
     service, _ = _bound_with_deadline(tmp_path, soon)
     # Before any bound call the stash is empty — the note must not do I/O of
     # its own to answer.
@@ -281,12 +281,12 @@ def test_read_paths_stash_the_deadline_and_note_fires_only_inside_the_last_day(
     assert "trial" in note
     assert "snapshot" in note
 
-    far = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
+    far = (datetime.now(UTC) + timedelta(days=3)).isoformat()
     calm, _ = _bound_with_deadline(tmp_path / "far", far)
     asyncio.run(calm.sync_decrypted_records())
     assert calm.access_note_if_expiring() is None
 
-    past = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    past = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
     lapsed, _ = _bound_with_deadline(tmp_path / "past", past)
     asyncio.run(lapsed.sync_decrypted_records())
     # Past deadline: the server's own refusal is the authoritative message, and

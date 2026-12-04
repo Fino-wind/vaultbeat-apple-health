@@ -13,11 +13,11 @@ import json
 import stat
 from pathlib import Path
 
+from test_service import FakeCloudClient, _make_envelope, _water_payload
+
 from vaultbeat_mcp_local.cache import LocalRecordCache
 from vaultbeat_mcp_local.service import VaultbeatLocalService
 from vaultbeat_mcp_local.store import ConfigStore
-
-from test_service import FakeCloudClient, _make_envelope, _water_payload
 
 
 def _bound(tmp_path: Path, **cache_kwargs) -> tuple[VaultbeatLocalService, FakeCloudClient, str]:

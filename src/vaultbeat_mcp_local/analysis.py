@@ -151,7 +151,7 @@ SERIES: tuple[SeriesSpec, ...] = (
                "daytime (`daytime_main_sleep`: a nap, not a night) and main sleeps under 3 h with "
                "no stage breakdown (`short_unstaged`: a nap or a partly recorded night). Each "
                "excluded day is listed with its times and minutes, and stays in `get_sleep_nights`",
-               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
     # ── Sleep structure and timing (2026-09-24) ─────────────────────────────
     # Every one reads `sleep_nights`, the same rows `get_sleep_nights` prints,
     # so `get_metric` fetches them in ONE decrypt and an average can always be
@@ -168,36 +168,40 @@ SERIES: tuple[SeriesSpec, ...] = (
                "time before telling the user. Days whose only main sleep began after 08:00 and "
                "ended the same day (a daytime or evening nap), and main sleeps under 3 h with no "
                "stage breakdown, are excluded and listed",
-               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
     SeriesSpec("wake_minutes", "sleep_nights", "nights", "wake_minutes", "minutes from midnight",
                "when the night's main sleep ended, minutes from that day's midnight (450 = 07:30)",
-               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
     SeriesSpec("sleep_midpoint_minutes", "sleep_nights", "nights", "midpoint_minutes", "minutes from midnight",
                "halfway between bedtime and wake, minutes from midnight — the usual measure of "
                "sleep timing; compare weekdays with weekends for social jet lag",
-               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
     SeriesSpec("deep_sleep_minutes", "sleep_nights", "nights", "deep_minutes", "minutes",
-               "Watch-staged nights only", exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               "Watch-staged nights only",
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("rem_sleep_minutes", "sleep_nights", "nights", "rem_minutes", "minutes",
-               "Watch-staged nights only", exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               "Watch-staged nights only",
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("core_sleep_minutes", "sleep_nights", "nights", "core_minutes", "minutes",
-               "Watch-staged nights only", exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               "Watch-staged nights only",
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("awake_in_sleep_minutes", "sleep_nights", "nights", "awake_minutes", "minutes",
                "time scored awake inside the night's sleep; Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("deep_sleep_percent", "sleep_nights", "nights", "deep_percent", "%",
                "deep as a share of time asleep that night (0-100); average this rather than "
-               "dividing two averaged series", exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               "dividing two averaged series",
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("rem_sleep_percent", "sleep_nights", "nights", "rem_percent", "%",
                "REM as a share of time asleep that night (0-100)",
-               exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("awakenings", "sleep_nights", "nights", "awakenings", "count",
                "awake intervals between the first and last asleep sample; waking for the day "
                "is not counted. Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("longest_sleep_bout_minutes", "sleep_nights", "nights", "longest_sleep_bout_minutes",
                "minutes", "the longest run of sleep with no awake interval in it",
-               exclude_when=("is_in_bed_only", "motion_inferred", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
     SeriesSpec("sleep_24h_minutes", "sleep_nights", "nights", "total_sleep_24h_minutes", "minutes",
                "ALL measured sleep that day — the main sleep plus naps and the other half of a "
                "broken night. `sleep_minutes` is the main sleep alone, over the same days: a day "
@@ -206,7 +210,7 @@ SERIES: tuple[SeriesSpec, ...] = (
                # The same days as `sleep_minutes`, so the day's total can never
                # average BELOW its main sleep: with the short fragments in here and
                # out of there, a year read 393 against 403 minutes (2026-10-03).
-               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
     SeriesSpec("sleep_segments", "sleep_nights", "nights", "sleep_segments", "count",
                "separate sleeps that day; 1 = one unbroken main sleep, 2+ = naps or a broken night",
                exclude_when=("is_in_bed_only", "motion_inferred",)),

@@ -18,7 +18,7 @@ The cloud stores ciphertext it cannot read. The key that opens it is generated o
 
 - **The Vaultbeat iOS app**, 1.2.3 or newer, signed in — [App Store](https://apps.apple.com/app/id6759241985?pt=128558141&ct=dev&mt=8)
 - **[uv](https://docs.astral.sh/uv/)** (for `uvx`). The server needs Python 3.11+, and `uvx` downloads a suitable interpreter by itself if your system Python is older.
-- **Vaultbeat Pro for agent access.** Pairing a machine starts a 3-day trial of the AI interface; after that, reads and writes need Pro, bought in the iOS app (Settings → Membership). When access lapses nothing is deleted, and buying Pro resumes this machine without re-pairing.
+- **Vaultbeat Pro for agent access.** Pairing a machine starts a free trial of the AI interface; after that, reads and writes need Pro, bought in the iOS app (Settings → Membership). When access lapses nothing is deleted, and buying Pro resumes this machine without re-pairing.
 
 How much history this server can read is decided by what the app uploads. With Pro, that is your whole history. A trial uploads your whole history on app 1.2.9 and later, and your last 7 days on 1.2.8 and earlier. Without either, app 1.2.8 and earlier upload your last 7 days and app 1.2.9 and later upload nothing. So a short history is usually a plan boundary, not a sync delay — `vaultbeat_doctor` tells the causes apart.
 
@@ -30,7 +30,7 @@ How much history this server can read is decided by what the app uploads. With P
 uvx vaultbeat-apple-health@latest bind
 ```
 
-It prints a QR code and waits. In the Vaultbeat app open **MCP tab → Connect an AI server** (app 1.2.8 and earlier: Settings → Data & AI) and scan it. The command waits 5 minutes (`--timeout` to change); once scanned there are 10 minutes to finish.
+It prints a QR code and waits. In the Vaultbeat app open **MCP tab → Connect an AI server** and scan it. The command waits 5 minutes (`--timeout` to change); once scanned there are 10 minutes to finish.
 
 **2. Add the server to your MCP client.**
 
@@ -70,7 +70,7 @@ Any other MCP client: run `uvx vaultbeat-apple-health@latest serve --transport s
 uvx vaultbeat-apple-health@latest doctor
 ```
 
-It checks the config, the private key, cloud reachability, the pairing and a real fetch-and-decrypt round trip, and lists which data types have nothing to read yet. Right after pairing the phone is still sealing your history for the new machine, so a few kinds may be empty for a while; **MCP tab → Re-sync all health data to AI** in the app (app 1.2.8 and earlier: Settings → Data & AI) speeds it up.
+It checks the config, the private key, cloud reachability, the pairing and a real fetch-and-decrypt round trip, and lists which data types have nothing to read yet. Right after pairing the phone is still sealing your history for the new machine, so a few kinds may be empty for a while; **MCP tab → Re-sync all health data to AI** in the app speeds it up.
 
 ### Try it without an iPhone
 
@@ -83,7 +83,7 @@ uvx vaultbeat-apple-health@latest --demo serve --transport stdio   # wire this i
 
 ## MCP tools
 
-29 tools. **Reads return your own data** — the account that paired this machine. Tools marked *partner* also take `partner=true` to read what your partner chose to share with you in their app — sleep, water and weight, and cycle, symptoms, moods and notes only if they turned that on. The two people are never mixed in one result. Every read tool takes `fresh=true` to skip the local cache.
+32 tools. **Reads return your own data** — the account that paired this machine. Tools marked *partner* also take `partner=true` to read what your partner chose to share with you in their app — sleep, water and weight, and cycle, symptoms, moods and notes only if they turned that on. The two people are never mixed in one result. Every read tool takes `fresh=true` to skip the local cache.
 
 **Diagnostics**
 
@@ -102,7 +102,7 @@ uvx vaultbeat-apple-health@latest --demo serve --transport stdio   # wire this i
 | `get_state_of_mind` *partner* | Moods — Apple Health's State of Mind: how pleasant each feeling was (valence and Apple's seven regions), Apple's feeling words and life areas, from the Watch, the Health app or other apps, and the ones an AI recorded; per-day count and average. The 100 newest by default, or a `since` / `until` window for older ones. Sensitive. |
 | `get_notes` *partner* | Free-text notes on days, with who wrote them. Sensitive. |
 | `get_strength_log` | Strength sessions: exercises, sets × reps, volume per session. |
-| `get_food_log` | Meals and items per day, with optional kcal / protein / fat / carbs. The 14 newest days that have a log by default (not a calendar fortnight), or a `since` / `until` window. |
+| `get_food_log` | Meals and items per day, with optional kcal / protein / fat / carbs. The 14 newest days that have a log by default (not a calendar fortnight), or a `since` / `until` window. `compact=true` keeps each day's meals, foods and per-meal / per-day totals and drops the long notes — a month fits in one result. |
 | `get_workouts` | Workouts: type, duration, calories, distance. |
 | `get_user_profile` | Sex, age, date of birth and height. Needs Vaultbeat for iOS 1.2.9 or later. |
 
@@ -124,7 +124,9 @@ The analysis tools return numbers only — no scores, grades or verdicts — and
 | Tool | What it does |
 | --- | --- |
 | `log_food_append` / `log_strength_append` / `log_note_append` | Add to a day. Cannot delete anything — the safe default when a day may already have entries. |
-| `log_food_entry` / `log_strength_entry` / `log_note` | **Replace that whole day** with what is passed, and report exactly what was removed. |
+| `log_food_entry` / `log_strength_entry` / `log_note` | **Replace that whole day** with what is passed, and report exactly what was removed. The food tools take `compact=true` for a receipt instead of echoing the stored day. |
+| `log_food_batch` | Log several days in one call: append (cannot delete; refuses `note`) or replace, validated before the first write, compact receipts by default, with a named per-day failure report. |
+| `update_food_item` / `delete_food_item` | Change or remove ONE item in one meal by name or index. Everything else on the day survives; an ambiguous name is refused. |
 | `log_weight_entry` | Record a weigh-in, keeping that day's body composition. |
 | `log_symptom` | Record one symptom the person reports, as structured fields a later read can match against sleep, food and heart rate. |
 | `update_symptom` / `delete_symptom` | Change a reported symptom (usually its end time), or erase one logged by mistake. |
@@ -148,7 +150,7 @@ The server also serves eight prompts over `prompts/list` — `daily_brief`, `sle
 - **Decryption happens only on this machine.** The cloud holds ciphertext and per-recipient wrapped keys; the private key that opens them is generated here when you pair.
 - **Health data leaves this package only through MCP.** The command-line subcommands pair a machine, report on that pairing and start the server; none of them prints health data.
 - **Sensitive categories.** Your cycle and the symptoms Apple Health records reach this server only after you turn them on, per category, in the iOS app — they are off by default. Your notes, your moods (State of Mind, from Apple Health and from `log_state_of_mind`) and the symptoms you report yourself (in the app, or through `log_symptom`) are always readable by your own agent. None of these reaches your partner's agent unless you turn on sharing it with them.
-- **Unpair at any time** from the app's MCP tab (app 1.2.8 and earlier: Settings → Data & AI); the machine can then decrypt nothing new.
+- **Unpair at any time** from the app's MCP tab; the machine can then decrypt nothing new.
 - Tool results never contain the private key or the server token.
 
 ### Where the private key lives

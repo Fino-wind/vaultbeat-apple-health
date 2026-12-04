@@ -52,12 +52,12 @@ import asyncio
 import hashlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
-
 from mcp import Client
 from mcp.server.mcpserver import MCPServer
+
 import vaultbeat_mcp_local.demo as demo_module
 import vaultbeat_mcp_local.service as service_module
 from vaultbeat_mcp_local.client import PollBindingResult
@@ -70,7 +70,7 @@ from vaultbeat_mcp_local.demo import (
 )
 from vaultbeat_mcp_local.mcp_server import run_mcp_server
 from vaultbeat_mcp_local.service import KNOWN_METRIC_TYPES, VaultbeatLocalService
-from vaultbeat_mcp_local.store import ConfigStore
+from vaultbeat_mcp_local.store import ConfigError, ConfigStore
 
 # ── Test scaffolding ─────────────────────────────────────────────────────────
 
@@ -88,6 +88,14 @@ from vaultbeat_mcp_local.store import ConfigStore
 _ARGS: dict[str, dict[str, Any]] = {
     "log_food_entry": {"date": "2026-08-20", "meals": [{"items": [{"food": "香蕉"}]}]},
     "log_food_append": {"date": "2026-08-20", "meals": [{"items": [{"food": "香蕉"}]}]},
+    "log_food_batch": {
+        "entries": [
+            {"date": "2026-08-20", "meals": [{"items": [{"food": "香蕉"}]}]},
+            {"date": "2026-08-21", "meals": [{"items": [{"food": "米饭"}]}]},
+        ]
+    },
+    "update_food_item": {"date": "2026-08-20", "meal": "lunch", "item": "香蕉", "kcal": 0},
+    "delete_food_item": {"date": "2026-08-20", "meal": "lunch", "item": "香蕉"},
     "log_strength_entry": {
         "date": "2026-08-20",
         "exercises": [{"name": "卧推", "sets": [{"weightKg": 30, "reps": 8}]}],
@@ -133,6 +141,9 @@ _ARGS: dict[str, dict[str, Any]] = {
 _WRITE_TOOLS: dict[str, str] = {
     "log_food_entry": "log_food_entry",
     "log_food_append": "log_food_entry",
+    "log_food_batch": "log_food_batch",
+    "update_food_item": "update_food_item",
+    "delete_food_item": "delete_food_item",
     "log_strength_entry": "log_strength_entry",
     "log_strength_append": "log_strength_entry",
     "log_note": "log_note",
@@ -199,8 +210,8 @@ class _RecordingCloud:
     #: Shared across instances: the service builds a fresh client per call
     #: (`self._cloud_client or VaultbeatCloudClient(...)`), so per-instance lists
     #: would scatter the record across objects the test never sees.
-    calls: list[str] = []
-    writes: list[str] = []
+    calls: ClassVar[list[str]] = []
+    writes: ClassVar[list[str]] = []
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         pass
@@ -942,7 +953,7 @@ def test_two_services_with_different_modes_coexist_in_one_process(
     assert str(records[0].owner_user_id).startswith("demo")
     # And the real one is untouched by the other's existence: unbound, so it
     # raises rather than quietly borrowing the demo dataset.
-    with pytest.raises(Exception):
+    with pytest.raises(ConfigError):
         asyncio.run(real.sync_decrypted_records(metric_type="activity"))
 
 

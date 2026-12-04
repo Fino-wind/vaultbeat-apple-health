@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import base64
 import asyncio
+import base64
 import json
 import stat
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -15,23 +15,21 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from vaultbeat_mcp_local.client import PollBindingResult, VaultbeatUnsupportedMetricError
-from vaultbeat_mcp_local.crypto import ENVELOPE_INFO
-from vaultbeat_mcp_local.crypto import VaultbeatCryptoError
-from vaultbeat_mcp_local.crypto import generate_x25519_keypair
+from vaultbeat_mcp_local.crypto import ENVELOPE_INFO, VaultbeatCryptoError, generate_x25519_keypair
 from vaultbeat_mcp_local.service import (
-    ProfileRecord,
-    parse_profile_record,
     BodyDay,
+    MenstrualDay,
+    MenstrualSample,
+    ProfileRecord,
+    VaultbeatLocalService,
+    WaterDay,
     _local_calendar_day,
     _local_midnight_iso,
     _parse_iso8601,
     detect_ovulation_from_wrist_temp,
-    MenstrualDay,
-    MenstrualSample,
-    VaultbeatLocalService,
-    WaterDay,
     parse_body_day,
     parse_menstrual_day,
+    parse_profile_record,
     parse_water_day,
     summarize_menstrual_cycle,
     summarize_water_intake,
@@ -387,7 +385,7 @@ def test_sync_never_reports_an_envelope_sealed_for_a_different_recipient(tmp_pat
     service.start_binding(server_name="Mac Studio", api_base_url="https://api.test")
     asyncio.run(service.poll_once())
 
-    stranger_private, stranger_public = generate_x25519_keypair()
+    _stranger_private, stranger_public = generate_x25519_keypair()
     cloud.envelopes = [_make_envelope(stranger_public, b'{"bpm":64}', metric_type="resting_hr", blob_id="resting_hr-3")]
 
     records, errors = asyncio.run(service.sync_decrypted_records(limit=10, fresh=True))
@@ -721,6 +719,14 @@ def test_detect_ovulation_missing_night_tolerance_is_bounded() -> None:
 
     two_holes = _wrist_readings(base + [("2026-06-15", 0.25), ("2026-06-18", 0.26), ("2026-06-19", 0.27)])
     assert detect_ovulation_from_wrist_temp(two_holes, datetime(2026, 6, 1)) is None
+
+    # A 5-day Sleep Focus gap right before the elevated run must not fabricate an
+    # exact ovulation date at run[0] - 1 day.
+    pre_shift_gap = _wrist_readings(
+        [(f"2026-11-{d:02d}", -0.40) for d in range(2, 8)]
+        + [("2026-11-13", 0.20), ("2026-11-14", 0.22), ("2026-11-15", 0.25)]
+    )
+    assert detect_ovulation_from_wrist_temp(pre_shift_gap, datetime(2026, 11, 1)) is None
 
 
 def test_summarize_menstrual_cycle_fuses_detected_ovulation() -> None:
@@ -1556,7 +1562,7 @@ def test_log_strength_entry_creates_fresh_entry_and_round_trips(tmp_path: Path) 
 
 
 def test_log_strength_entry_editing_same_day_reuses_entry_id(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     first = asyncio.run(
         service.log_strength_entry(
@@ -1583,7 +1589,7 @@ def test_log_strength_entry_editing_same_day_reuses_entry_id(tmp_path: Path) -> 
 
 
 def test_log_strength_entry_different_days_create_separate_entries(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     day1 = asyncio.run(
         service.log_strength_entry(
@@ -1872,7 +1878,7 @@ def test_log_food_entry_creates_fresh_entry_and_round_trips(tmp_path: Path) -> N
 
 
 def test_log_food_entry_editing_same_day_reuses_entry_id(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     first = asyncio.run(
         service.log_food_entry(
@@ -2152,7 +2158,7 @@ def test_parse_failure_is_stage_tagged_and_carries_errors_note(tmp_path: Path) -
 
 
 def test_log_food_entry_merge_appends_without_dropping(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     first = asyncio.run(
         service.log_food_entry(
@@ -2190,7 +2196,7 @@ def test_log_food_entry_merge_appends_without_dropping(tmp_path: Path) -> None:
 
 
 def test_log_food_entry_replace_mode_still_replaces(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     asyncio.run(
         service.log_food_entry(
@@ -2210,7 +2216,7 @@ def test_log_food_entry_replace_mode_still_replaces(tmp_path: Path) -> None:
 
 
 def test_log_food_entry_structured_nutrition_persists(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     result = asyncio.run(
         service.log_food_entry(
@@ -2242,7 +2248,7 @@ def test_log_food_entry_structured_nutrition_persists(tmp_path: Path) -> None:
 
 
 def test_log_food_entry_rejects_bad_nutrition_values(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     try:
         asyncio.run(
@@ -2428,7 +2434,7 @@ def test_log_note_creates_and_round_trips(tmp_path: Path) -> None:
 
 
 def test_log_note_same_kind_day_upserts_in_place(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     first = asyncio.run(service.log_note(text="v1", kind="general", date="2026-07-24"))
     second = asyncio.run(service.log_note(text="v2 修订", kind="general", date="2026-07-24"))
@@ -2445,7 +2451,7 @@ def test_log_note_same_kind_day_upserts_in_place(tmp_path: Path) -> None:
 
 
 def test_log_note_rejects_ios_kinds_and_empty_text(tmp_path: Path) -> None:
-    service, cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
+    service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
 
     for bad_kind in ("sleep", "menstrual", "day", "diary"):
         try:
@@ -2627,7 +2633,7 @@ def test_wrist_temp_carries_honest_absolute_field(tmp_path: Path) -> None:
 
 def _basal_day_envelopes(
     public_key: str,
-    day: "date",
+    day: date,
     total_kcal: float,
     *,
     hours: int = 24,
@@ -2703,7 +2709,8 @@ def test_total_energy_burned_excludes_partial_today_from_average(tmp_path: Path)
     Today is given a FULL 24 buckets deliberately: if it were also short, the
     test would pass for either reason and would not pin which one.
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -2737,7 +2744,8 @@ def test_total_energy_burned_excludes_days_the_watch_barely_covered(tmp_path: Pa
     downstream action is `average_tdee_kcal - 500`, and a low-biased average
     silently deepens the deficit.
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -2792,7 +2800,8 @@ def test_basal_coverage_threshold_is_22_of_24(
     defect. 23 must NOT flag, or a DST changeover day (23 local hours) raises a
     false alarm once a year in Portugal.
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     day = _date_type.today() - _td(days=1)
@@ -2818,7 +2827,8 @@ def test_total_energy_burned_reads_past_the_basal_display_cap(tmp_path: Path) ->
     as "the Watch was off" is an Invariant 57 violation, and it is invisible:
     the wrong answer looks exactly like a legitimately sparse history.
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -2860,7 +2870,8 @@ def test_basal_energy_series_reads_the_whole_history_not_a_display_page(tmp_path
     761 days on the same account, because its path already passed
     `day_limit=None`.
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -2891,7 +2902,8 @@ def test_a_calendar_window_bounds_its_exclusions_and_its_more_available(tmp_path
     instead of with `since` — reporting withheld history for a window read in
     full. G9 rides along: `total_available` here counts hourly samples, and the
     block now says so."""
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -2928,7 +2940,8 @@ def test_a_calendar_window_bounds_its_exclusions_and_its_more_available(tmp_path
 
 def test_basal_energy_records_reports_coverage_and_a_denominator(tmp_path: Path) -> None:
     """The newest day is the one most likely to be quoted bare, and to be short."""
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -4495,7 +4508,8 @@ def test_basal_coverage_is_measured_past_the_daily_display_cap(tmp_path: Path) -
     Invariant 62 — consuming a display cap as if it were the data, which once
     reported 60 present days as missing.
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -4559,7 +4573,8 @@ def test_total_energy_burned_coverage_shows_the_window_was_wider_than_the_data(
     This is the one reader whose parameter really is a window, and the one whose
     output feeds a standing action (a diet target at `average_tdee_kcal - 500`).
     """
-    from datetime import date as _date_type, timedelta as _td
+    from datetime import date as _date_type
+    from datetime import timedelta as _td
 
     service, cloud, public_key = _bound_service(tmp_path)
     today = _date_type.today()
@@ -4662,7 +4677,7 @@ def test_local_days_use_the_offset_of_that_day_not_todays(monkeypatch: Any) -> N
     summer and a winter day means the old code fails here whatever today is.
     """
     import time
-    from datetime import date as _date_type, timezone
+    from datetime import date as _date_type
 
     from vaultbeat_mcp_local.service import (
         _local_calendar_day,
@@ -4677,8 +4692,8 @@ def test_local_days_use_the_offset_of_that_day_not_todays(monkeypatch: Any) -> N
         assert _local_midnight_iso(_date_type(2026, 12, 1)) == "2026-12-01T05:00:00Z"
         assert _local_date_fields("2026-07-01T04:00:00Z")["local_date"] == "2026-07-01"
         assert _local_date_fields("2026-12-01T05:00:00Z")["local_date"] == "2026-12-01"
-        assert _local_calendar_day(datetime(2026, 7, 1, 4, 0, tzinfo=timezone.utc)) == _date_type(2026, 7, 1)
-        assert _local_calendar_day(datetime(2026, 12, 1, 5, 0, tzinfo=timezone.utc)) == _date_type(2026, 12, 1)
+        assert _local_calendar_day(datetime(2026, 7, 1, 4, 0, tzinfo=UTC)) == _date_type(2026, 7, 1)
+        assert _local_calendar_day(datetime(2026, 12, 1, 5, 0, tzinfo=UTC)) == _date_type(2026, 12, 1)
     finally:
         monkeypatch.undo()
         time.tzset()
@@ -4759,6 +4774,8 @@ _NON_READ_SERVICE_COROUTINES = frozenset(
         "doctor",  # a self-diagnosis report; owns no health rows
         "delete_state_of_mind",
         "delete_symptom",
+        "delete_food_item",
+        "log_food_batch",
         "log_food_entry",
         "log_note",
         "log_state_of_mind",
@@ -4770,6 +4787,7 @@ _NON_READ_SERVICE_COROUTINES = frozenset(
         "report_bind_started",  # binding lifecycle: tells the phone bind started (#106)
         "sync_decrypted_records",  # the layer every reader is built ON
         "update_symptom",
+        "update_food_item",
         # A catalog, not a reading. One `coverage` block would have to speak for
         # fifteen series whose extents genuinely differ — VO2max has eight days
         # where steps has hundreds — and collapsing those into one pair of dates
@@ -4992,7 +5010,7 @@ def test_series_overview_survives_one_unreadable_kind() -> None:
     methods = {spec.method for spec in SERIES}
     for name in methods:
         setattr(service, name, _empty)
-    setattr(service, "resting_hr_records", _boom)
+    service.resting_hr_records = _boom
 
     rows = asyncio.run(service.series_overview())
     by_name = {row["series"]: row for row in rows}
@@ -5888,7 +5906,7 @@ def test_a_symptom_logged_now_is_filed_under_the_local_day_not_the_utc_day() -> 
     """07:30 in Beijing is 23:30 UTC the day before — "我肚子疼" belongs to today."""
     import os
     import time
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from vaultbeat_mcp_local.service import _validate_symptom_fields
 
@@ -5899,7 +5917,7 @@ def test_a_symptom_logged_now_is_filed_under_the_local_day_not_the_utc_day() -> 
         fields = _validate_symptom_fields(
             symptom_type="abdominal_cramps", severity="mild", onset_at=None, end_at=None,
             day=None, display_name=None, body_location=None, triggers=None, note=None,
-            default_onset=datetime(2026, 10, 3, 23, 30, tzinfo=timezone.utc),
+            default_onset=datetime(2026, 10, 3, 23, 30, tzinfo=UTC),
         )
     finally:
         if previous is None:
@@ -6104,11 +6122,10 @@ def test_food_and_strength_days_the_phone_resealed_take_a_version_row(tmp_path: 
 def test_entry_stamps_are_whole_seconds_and_always_move_forward() -> None:
     """Invariant 96's tie needs the phone's re-upload to say the same instant as the
     version row, and the phone's encoder drops fractions (GitHub #93)."""
-    from datetime import timezone
 
     from vaultbeat_mcp_local.service import _entry_stamps
 
-    now = datetime(2026, 10, 9, 3, 0, 4, 900000, tzinfo=timezone.utc)
+    now = datetime(2026, 10, 9, 3, 0, 4, 900000, tzinfo=UTC)
     assert _entry_stamps(None, None, now=now) == ("2026-10-09T03:00:04Z", "2026-10-09T03:00:04Z")
     # A pre-0.9.3 version in the same second would otherwise beat its own rewrite.
     assert _entry_stamps("2026-10-01T01:02:03.456789Z", "2026-10-09T03:00:04.500000Z", now=now) == (
@@ -6462,7 +6479,7 @@ def test_a_mood_logged_now_is_filed_under_the_local_day_not_the_utc_day() -> Non
     """07:30 in Beijing is 23:30 UTC the day before — the person's day wins."""
     import os
     import time
-    from datetime import datetime, timezone
+    from datetime import datetime
 
     from vaultbeat_mcp_local.service import _validate_state_of_mind_fields
 
@@ -6473,7 +6490,7 @@ def test_a_mood_logged_now_is_filed_under_the_local_day_not_the_utc_day() -> Non
         fields = _validate_state_of_mind_fields(
             valence=0.1, labels=None, associations=None, kind="momentaryEmotion",
             logged_at=None, day=None, note=None,
-            now=datetime(2026, 10, 3, 23, 30, tzinfo=timezone.utc),
+            now=datetime(2026, 10, 3, 23, 30, tzinfo=UTC),
         )
     finally:
         if previous is None:
@@ -6605,11 +6622,10 @@ def test_an_apple_health_mood_cannot_be_deleted_from_here(tmp_path: Path) -> Non
 
 def _a_year_of_daily_moods(tmp_path: Path) -> tuple[Any, Any]:
     """A daily logger's year: one Apple Health daily mood a day, 2025-10-04 on."""
-    from datetime import timezone
 
     service, cloud, public_key = _bound_service_with_owner_identity(tmp_path)
     for index in range(365):
-        day = datetime(2025, 10, 4, tzinfo=timezone.utc) + timedelta(days=index)
+        day = datetime(2025, 10, 4, tzinfo=UTC) + timedelta(days=index)
         payload = _apple_health_mood_day(
             f"state_of_mind-abcd1234-{int(day.timestamp())}",
             {

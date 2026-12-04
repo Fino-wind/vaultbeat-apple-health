@@ -1406,7 +1406,10 @@ def test_our_own_failures_reach_the_agent_with_their_reason(monkeypatch: Any, tm
     """GitHub #88: the SDK drops the message of any exception that is not a
     ToolError, so the trial-expired sentence — the one moment the person must
     hear "subscribe", not "error" — reached agents as "Error executing tool X"."""
-    from vaultbeat_mcp_local.client import VaultbeatTrialExpiredError, VaultbeatUnsupportedMetricError
+    from vaultbeat_mcp_local.client import (
+        VaultbeatTrialExpiredError,
+        VaultbeatUnsupportedMetricError,
+    )
     from vaultbeat_mcp_local.service import VaultbeatLocalService
 
     for raised in (VaultbeatTrialExpiredError("2026-10-01T00:00:00Z"), VaultbeatUnsupportedMetricError("state_of_mind")):

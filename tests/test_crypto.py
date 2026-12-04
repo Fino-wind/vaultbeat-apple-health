@@ -203,7 +203,7 @@ def test_decrypt_blob_payload_rejects_truncated_wrapped_dek() -> None:
 )
 def test_decrypt_blob_payload_rejects_wrong_length_private_key(bad_private_b64: str) -> None:
     """crypto.py line 108: raises VaultbeatCryptoError when private key != 32 bytes."""
-    priv, pub = generate_x25519_keypair()
+    _priv, pub = generate_x25519_keypair()
     ct_b64, envelopes = encrypt_blob_payload(
         plaintext=b"x",
         recipients=[RecipientKey("owner_user", "u-1", pub)],
@@ -420,7 +420,7 @@ def test_decrypt_blob_payload_rejects_non_base64_ciphertext() -> None:
 
 def test_decrypt_blob_payload_rejects_non_base64_private_key() -> None:
     """_b64decode raises VaultbeatCryptoError when private_key_base64 is not valid base64."""
-    priv, pub = generate_x25519_keypair()
+    _priv, pub = generate_x25519_keypair()
     ct_b64, envelopes = encrypt_blob_payload(
         plaintext=b"x",
         recipients=[RecipientKey("owner_user", "u-1", pub)],

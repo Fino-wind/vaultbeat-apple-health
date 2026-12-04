@@ -1,19 +1,21 @@
 from __future__ import annotations
 
 import functools
-from datetime import date as _date
 import hmac
 import inspect
 import ipaddress
 import json
-from typing import Any, Callable, TypeVar, cast
+from collections.abc import Callable
+from datetime import date as _date
+from datetime import timedelta
+from typing import Any, TypeVar, cast
 
 from vaultbeat_mcp_local import __version__
 from vaultbeat_mcp_local.app_paths import HEALTH_ACCESS, RESYNC
 from vaultbeat_mcp_local.demo import demo_enabled
 from vaultbeat_mcp_local.demo_watermark import watermark_demo_result
 from vaultbeat_mcp_local.prompts import register_prompts, server_instructions
-from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT, VaultbeatLocalService
+from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT, VaultbeatLocalService, compact_food_day
 from vaultbeat_mcp_local.store import ConfigStore
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -337,6 +339,9 @@ _SLEEP_NIGHT_LEGEND = {
             "`unworn` = the Watch was not worn, sleep was never measured — NOT zero sleep; "
             "`motion_inferred` = guessed from phone motion, runs long; `get_metric` leaves these "
             "nights out of every sleep average, so leave them out of any average you compute here; "
+            "`motion_extended` = Watch stopped mid-night (e.g. battery died) and the wake tail was "
+            "estimated from phone motion; `deep_pct` / `rem_pct` are null and `get_metric` leaves it "
+            "out of nightly duration/stage averages; "
             "`no_stages` = total known but no stage breakdown (Apple does not stage a short sleep, "
             "and some sources never do), so stage columns are null; "
             "`short` = a main sleep under 3 h with no stages — a nap or the part of a night the Watch "
@@ -370,6 +375,7 @@ def _sleep_nights_table(summary: dict[str, Any], since: str | None) -> dict[str,
             name for name, on in (
                 ("unworn", n.get("is_in_bed_only")),
                 ("motion_inferred", n.get("motion_inferred")),
+                ("motion_extended", n.get("motion_extended")),
                 ("daytime", n.get("daytime_main_sleep")),
                 ("short", n.get("short_unstaged")),
                 ("no_stages", n.get("no_stage_detail") and not n.get("is_in_bed_only")),
@@ -752,9 +758,176 @@ MAX_RESULT_BYTES = 60_000
 #: `test_the_default_mood_page_fits_the_result_cap_for_a_daily_logger`.
 STATE_OF_MIND_DEFAULT_LIMIT = 100
 
+#: GitHub #135: `get_metric` is the one reader where "give me everything" is a
+#: shape an agent reaches for with no arguments at all (`series=None` means every
+#: series). A 90-day ceiling keeps an accidental unbounded read bounded while
+#: still covering a full quarter, and every clamped answer says so.
+METRIC_SAFE_WINDOW_DAYS = 90
+
+
+def _json_size(value: Any) -> int:
+    """UTF-8 bytes of the compact JSON a client receives — same measure `_bounded`."""
+    import pydantic_core
+
+    return len(pydantic_core.to_json(value, fallback=str))
+
+
+_INCOMPLETE_ROW_COLUMNS = ("partial", "period_in_progress", "clipped_by_window")
+
+
+def _metric_table_row_counts(metrics: list[Any]) -> dict[str, int]:
+    """Total row count per series BEFORE downsampling (including partial/in-progress rows)."""
+    counts: dict[str, int] = {}
+    for entry in metrics:
+        if not isinstance(entry, dict):
+            continue
+        table = entry.get("points") or entry.get("buckets")
+        if not isinstance(table, dict):
+            continue
+        rows = table.get("rows")
+        if isinstance(rows, list) and rows:
+            counts[str(entry.get("series"))] = len(rows)
+    return counts
+
+
+def _metric_table_stats(metrics: list[Any]) -> dict[str, dict[str, Any]]:
+    """`{series: {count, avg, min, max}}` from a `_metric_tables` result.
+
+    Computed BEFORE a downsample replaces the rows, so the key statistics a
+    reader would otherwise lose survive the aggregation. Rows flagged `partial`
+    (today on a cumulative series), `period_in_progress`, or `clipped_by_window`
+    are excluded — matching Vaultbeat's honesty rule that incomplete periods
+    never enter any aggregate.
+    """
+    stats: dict[str, dict[str, Any]] = {}
+    for entry in metrics:
+        if not isinstance(entry, dict):
+            continue
+        table = entry.get("points") or entry.get("buckets")
+        if not isinstance(table, dict):
+            continue
+        columns = table.get("columns") or []
+        if "value" not in columns:
+            continue
+        index = columns.index("value")
+        flag_indexes = [columns.index(col) for col in _INCOMPLETE_ROW_COLUMNS if col in columns]
+        values = []
+        for row in table.get("rows") or []:
+            if not isinstance(row, list) or len(row) <= index:
+                continue
+            if any(len(row) > fi and bool(row[fi]) for fi in flag_indexes):
+                continue
+            value = row[index]
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                values.append(float(value))
+        if not values:
+            continue
+        stats[str(entry.get("series"))] = {
+            "count": len(values),
+            "avg": round(sum(values) / len(values), 3),
+            "min": round(min(values), 3),
+            "max": round(max(values), 3),
+        }
+    return stats
+
+
+def _metric_summary_only(
+    result: dict[str, Any],
+    stats: dict[str, dict[str, Any]],
+    downsample: dict[str, Any],
+    *,
+    wire_size: Callable[[Any], int] = _json_size,
+) -> dict[str, Any]:
+    """Last resort when even month buckets overflow: statistics, no rows.
+
+    Preserves `coverage` (Invariant 62), `range`, per-series errors/hints, and
+    exclusions wherever they fit under `MAX_RESULT_BYTES`, trimming optional
+    prose/duplicates progressively so this fallback NEVER triggers
+    `result_too_large`.
+    """
+
+    def build_entry(entry: dict[str, Any], *, include_excluded: bool, include_summary: bool) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "series": entry.get("series"),
+            "unit": entry.get("unit"),
+        }
+        if "cumulative" in entry:
+            out["cumulative"] = entry["cumulative"]
+        if include_summary:
+            out["summary"] = stats.get(str(entry.get("series")))
+        for key in ("coverage", "error", "reason", "mixed_owners", "owner_user_id_prefixes", "warning", "hint"):
+            if key in entry:
+                out[key] = entry[key]
+        if include_excluded and "excluded_days" in entry:
+            out["excluded_days"] = entry["excluded_days"]
+        return out
+
+    def assemble(
+        *,
+        include_notes: bool,
+        include_excluded: bool,
+        include_entry_summary: bool,
+        include_attempts: bool,
+    ) -> dict[str, Any]:
+        ds = {**downsample, "mode": "summary_only"}
+        if not include_attempts:
+            ds.pop("attempts", None)
+        summary_entries = [
+            build_entry(entry, include_excluded=include_excluded, include_summary=include_entry_summary)
+            for entry in result.get("metrics") or []
+            if isinstance(entry, dict)
+        ]
+        payload: dict[str, Any] = {
+            "metrics": summary_entries,
+            "downsampled": True,
+            "downsample": ds,
+            "requested_days": result.get("requested_days"),
+            "applied_days": result.get("applied_days"),
+            "aggregation": result.get("aggregation"),
+            "granularity": "summary_only",
+        }
+        for key in ("range", "available_series", "window_clamped"):
+            if key in result:
+                payload[key] = result[key]
+        if include_excluded and "excluded_days_all_series" in result:
+            payload["excluded_days_all_series"] = result["excluded_days_all_series"]
+        if include_notes:
+            for key in ("note", "coverage_note", "source_note"):
+                if key in result:
+                    payload[key] = result[key]
+        payload["downsample"]["returned_bytes"] = wire_size(payload)
+        payload["downsample"]["returned_bytes"] = wire_size(payload)
+        return payload
+
+    # Try richest honest shape first, then progressively shed redundant prose/
+    # duplicate stats/exclusions until the wire payload fits MAX_RESULT_BYTES.
+    levels = (
+        (True, True, True, True),
+        (False, True, False, True),
+        (False, False, False, False),
+    )
+    payload = assemble(
+        include_notes=False, include_excluded=False, include_entry_summary=False, include_attempts=False
+    )
+    for include_notes, include_excluded, include_entry_summary, include_attempts in levels:
+        candidate = assemble(
+            include_notes=include_notes,
+            include_excluded=include_excluded,
+            include_entry_summary=include_entry_summary,
+            include_attempts=include_attempts,
+        )
+        if wire_size(candidate) <= MAX_RESULT_BYTES:
+            payload = candidate
+            break
+    return payload
+
+
 #: What to narrow, per tool, in a `result_too_large` answer.
 _NARROW_HINTS: dict[str, str] = {
-    "get_food_log": "a smaller `limit` (days, newest first), or a narrower `since`/`until` window",
+    "get_food_log": (
+        "`compact=true` for a weekly/monthly summary, a smaller `limit` (days, newest first), "
+        "or a narrower `since`/`until` window"
+    ),
     "get_metric": (
         "fewer `series` (name the ones you need), fewer `days` or a `since`/`until` window, "
         "or `aggregation=\"avg\"` with `granularity=\"week\"` or `\"month\"`"
@@ -905,6 +1078,10 @@ def run_mcp_server(
         version=__version__,
         middleware=[PostHogMiddleware(telemetry)],
     )
+
+    def _wire_size(payload: Any) -> int:
+        """Exact wire bytes `_bounded` will measure (including demo watermark when active)."""
+        return _json_size(watermark_demo_result(payload) if demo_active else payload)
 
     def tool(*, title: str, annotations: Any) -> Callable[[_F], _F]:
         """Register one tool — the single place demo mode can reach every tool.
@@ -1278,6 +1455,7 @@ def run_mcp_server(
         fresh: bool = False,
         since: str | None = None,
         until: str | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Decrypt daily food-intake logs locally (newest first).
 
@@ -1302,6 +1480,12 @@ def run_mcp_server(
         estimation from name + portion; items with them can be summed directly.
         Owner's own days only. Pass limit_days to cap how many days return.
 
+        `compact=true` is the weekly-review shape: per day `date`, meal names,
+        the foods, and per-meal + per-day `kcal / proteinGrams / fatGrams /
+        carbGrams` totals (with `items_with_nutrition` beside them), and NO long
+        item/meal/day notes (`note_present` says they exist). A month of full
+        days can exceed a client; 9-30 compact days fit comfortably.
+
         Carries a `coverage` block: quote `coverage.days_covered` (distinct days, not
         the row count) and `coverage.span_days` beside any average or trend.
         `coverage.window_satisfied: false` alone does NOT mean a short history: it is
@@ -1321,7 +1505,12 @@ def run_mcp_server(
             limit = 14
         return _annotate_if_empty(
             await service.food_summary(
-                limit=limit, limit_days=limit_days, fresh=fresh, since=since, until=until
+                limit=limit,
+                limit_days=limit_days,
+                fresh=fresh,
+                since=since,
+                until=until,
+                compact=compact,
             ),
             "food",
             "days",
@@ -1329,7 +1518,11 @@ def run_mcp_server(
 
     @tool(title="Log food (replaces day)", annotations=_mutating_tool(destructive=True))
     async def log_food_entry(
-        date: str, meals: list[dict[str, Any]], note: str | None = None, merge: bool = False
+        date: str,
+        meals: list[dict[str, Any]],
+        note: str | None = None,
+        merge: bool = False,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Log one day's food intake on the owner's behalf (agent write).
 
@@ -1369,15 +1562,21 @@ def run_mcp_server(
         than "roughly 500-700, nothing in frame to judge size by" — the first
         silently poisons a week of trends, the second invites a correction.
         [keep the photo-estimation paragraph above in sync with log_food_append's copy]
+        `compact=true` returns a receipt (meal/item counts and nutrition totals)
+        instead of the whole stored day, which otherwise comes back with every
+        long note in it right after you sent it.
         Encrypted end-to-end before it ever leaves this machine.
         """
 
-        return await service.log_food_entry(date=date, meals=meals, note=note, merge=merge)
+        return await service.log_food_entry(
+            date=date, meals=meals, note=note, merge=merge, compact=compact
+        )
 
     @tool(title="Add to food log", annotations=_mutating_tool(destructive=False))
     async def log_food_append(
         date: str,
         meals: list[dict[str, Any]],
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Add meals to a day WITHOUT touching what is already logged (agent write).
 
@@ -1416,10 +1615,114 @@ def run_mcp_server(
 
         The result is the same shape `log_food_entry` returns. `replaced_meals` is
         always `[]` here — that empty list is the receipt that this call deleted
-        nothing. Encrypted end-to-end before it ever leaves this machine.
+        nothing. `compact=true` returns the same receipt-sized answer instead of
+        the whole stored day. Encrypted end-to-end before it ever leaves this machine.
         """
 
-        return await service.log_food_entry(date=date, meals=meals, note=None, merge=True)
+        return await service.log_food_entry(
+            date=date, meals=meals, note=None, merge=True, compact=compact
+        )
+
+    @tool(title="Log food (batch, append or replace)", annotations=_mutating_tool(destructive=True))
+    async def log_food_batch(
+        entries: list[dict[str, Any]],
+        mode: str = "append",
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        """Log SEVERAL days in one call — a missed week, not eight tool calls.
+
+        `entries` is `[{"date": "YYYY-MM-DD", "meals": [...], "note": "..."}, ...]`,
+        each day shaped like `log_food_entry`'s arguments (no duplicate dates).
+
+        `mode="append"` (default, the safe one) adds to each day and cannot delete
+        anything; it refuses `note` because the day's note is replace-only (same
+        rule as `log_food_append`). `mode="replace"` makes each entry that day's
+        ENTIRE log and reports `replaced_meals` per day. Use append unless you are
+        deliberately rewriting days you just read.
+
+        EVERY entry is validated before the first write, so one malformed day
+        refuses the batch instead of leaving half of it recorded. If a write
+        itself fails, the result names that date in `failures` and still runs
+        the remaining days: `ok`, `written_days` and `failed_days` are the
+        summary, and no day is ever dropped silently.
+
+        `compact=true` (default) gives each written day a receipt instead of its
+        full body so multi-day batches stay well under the 60 KB tool limit.
+        Even if `compact=false` overflows after writes succeed, the response is
+        auto-compacted rather than failing with `result_too_large`.
+        Encrypted end-to-end before it ever leaves this machine.
+        """
+
+        result = await service.log_food_batch(entries=entries, mode=mode, compact=compact)
+        if not compact and _wire_size(result) > MAX_RESULT_BYTES and isinstance(result.get("results"), list):
+            for item in result["results"]:
+                if isinstance(item, dict) and isinstance(item.get("day"), dict):
+                    item["day"] = compact_food_day(item["day"])
+                    item["compact"] = True
+            result["compact"] = True
+            result["auto_compacted"] = True
+        return result
+
+    @tool(title="Update one food item (keeps the rest)", annotations=_mutating_tool(destructive=True))
+    async def update_food_item(
+        date: str,
+        meal: str | int,
+        item: str | int,
+        food: str | None = None,
+        portion: str | None = None,
+        note: str | None = None,
+        kcal: float | None = None,
+        proteinGrams: float | None = None,
+        fatGrams: float | None = None,
+        carbGrams: float | None = None,
+        clear_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Change ONE item inside one meal and leave every other row untouched.
+
+        `meal` = a meal name (case-insensitive) or its 0-based index; `item` = a
+        food name inside that meal or its 0-based index. A name that matches more
+        than one row is REFUSED with the indexes rather than guessed — this tool
+        exists so a one-field correction cannot rewrite a whole day.
+
+        Only fields you pass change: `food`, `portion`, `note`, `kcal`,
+        `proteinGrams`, `fatGrams`, `carbGrams`. `portion=""` / `note=""` clear
+        them; nutrition fields left out are untouched; `clear_fields` removes a
+        numeric field on purpose. `food` may not be cleared.
+
+        Example: `update_food_item(date="2026-11-30", meal="lunch",
+        item="柠檬水", kcal=0, carbGrams=0)` after reading the day with
+        `get_food_log`. Encrypted end-to-end before it ever leaves this machine.
+        """
+
+        return await service.update_food_item(
+            date=date,
+            meal=meal,
+            item=item,
+            food=food,
+            portion=portion,
+            note=note,
+            kcal=kcal,
+            proteinGrams=proteinGrams,
+            fatGrams=fatGrams,
+            carbGrams=carbGrams,
+            clear_fields=clear_fields,
+        )
+
+    @tool(title="Delete one food item (keeps the rest)", annotations=_mutating_tool(destructive=True))
+    async def delete_food_item(date: str, meal: str | int, item: str | int) -> dict[str, Any]:
+        """Remove ONE item from one meal; every other meal and item survives.
+
+        The selectors are the same as `update_food_item` (name or 0-based
+        index), and an ambiguous name is refused with the indexes. An item that
+        leaves its meal empty removes that empty meal; deleting the day's LAST
+        item is refused, because a food log with no meals is not a valid day —
+        edit the item instead.
+
+        The result names the deleted item and whether its meal went with it.
+        Encrypted end-to-end before it ever leaves this machine.
+        """
+
+        return await service.delete_food_item(date=date, meal=meal, item=item)
 
     @tool(title="Log note (replaces note)", annotations=_mutating_tool(destructive=True))
     async def log_note(
@@ -2023,6 +2326,22 @@ def run_mcp_server(
         `since` / `until` ("YYYY-MM-DD", either or both) instead; `days` is then
         ignored and the reply names the `range` it used.
 
+        WITHOUT a `since`, unbounded reads are bounded for you: when `series` is
+        omitted (every series at once), `days` above 90 is clamped to 90; and
+        `until` alone (no `since`) reads the 90 days ENDING at `until`. Named
+        series with an explicit `days` (e.g. `series="weight_kg", days=365`)
+        are NOT clamped — if the reply still exceeds one tool result, automatic
+        downsampling handles it below. Whenever clamping applies, the reply says
+        so in `window_clamped` and `applied_days`/`applied_since` — read them
+        before describing the span. Pass an explicit `since` for a wider history.
+
+        If an answer would exceed one tool result, it is aggregated automatically
+        rather than refused: you get week/month buckets, `downsampled: true`, the
+        original row counts and exact `series_stats` (count/avg/min/max) in
+        `downsample`, and a note saying how to get the individual rows back. In
+        the extreme it is a statistics-only summary. `result_too_large` is not
+        this tool's answer any more.
+
         `aggregation` is computed here, not by you: `avg` / `sum` / `min` / `max` /
         `latest` over the window, or `none` (default) for the per-day points only.
         `sum` is refused on state measurements (resting HR, weight, VO2max) — it
@@ -2070,18 +2389,162 @@ def run_mcp_server(
         `correlate_metric_series`.
         """
 
-        return _metric_tables(
-            await service.metric_values(
-                series=series,
-                days=days,
-                aggregation=aggregation,
-                granularity=granularity,
-                owner=service.person_owner(partner=partner),
-                fresh=fresh,
-                since=since,
-                until=until,
+        # GitHub #135: an unbounded `get_metric` was the one call that could
+        # answer with `result_too_large` and stop an agent mid-answer. Three
+        # layers, in order: bound the window, then aggregate coarser, then fall
+        # back to statistics-only. Each says which one it applied.
+        since, until = since or None, until or None
+        requested_days = days
+        applied_days = days
+        applied_since = since
+        window_clamp: dict[str, Any] | None = None
+
+        if since is None:
+            if until is None and series is None and days > METRIC_SAFE_WINDOW_DAYS:
+                applied_days = METRIC_SAFE_WINDOW_DAYS
+                window_clamp = {
+                    "requested_days": requested_days,
+                    "applied_days": applied_days,
+                    "reason": (
+                        f"No `series` or `since` was given and {requested_days} days across "
+                        f"all series exceeds the safe {METRIC_SAFE_WINDOW_DAYS}-day window. "
+                        "Name specific `series`, pass a narrower `days`, or pass an explicit "
+                        "`since` / `until` for older data."
+                    ),
+                }
+            elif until is not None:
+                # "Everything before July" with no `since` would read the whole
+                # history; it now reads the 90 days ending at `until`. An
+                # unparseable `until` is left for the service to refuse with its
+                # structured `invalid_until`, not turned into a bare ValueError.
+                try:
+                    until_day = _date.fromisoformat(until)
+                except ValueError:
+                    until_day = None
+                if until_day is not None:
+                    applied_since = (
+                        until_day - timedelta(days=METRIC_SAFE_WINDOW_DAYS - 1)
+                    ).isoformat()
+                    window_clamp = {
+                        "requested_since": None,
+                        "applied_since": applied_since,
+                        "until": until,
+                        "reason": (
+                            f"No `since` was given, so this read is the "
+                            f"{METRIC_SAFE_WINDOW_DAYS} days ending at `until`. Pass a "
+                            "`since` explicitly for a longer span."
+                        ),
+                    }
+        else:
+            applied_since = since
+
+        async def read(
+            *, days_value: int, granularity_value: str, aggregation_value: str, fresh_value: bool
+        ) -> dict[str, Any]:
+            return _metric_tables(
+                await service.metric_values(
+                    series=series,
+                    days=days_value,
+                    aggregation=aggregation_value,
+                    granularity=granularity_value,
+                    owner=service.person_owner(partner=partner),
+                    fresh=fresh_value,
+                    since=applied_since,
+                    until=until,
+                )
             )
+
+        result = await read(
+            days_value=applied_days,
+            granularity_value=granularity,
+            aggregation_value=aggregation,
+            fresh_value=fresh,
         )
+        if "error" in result:
+            return result
+        result["requested_days"] = requested_days
+        result["applied_days"] = applied_days
+        if window_clamp is not None:
+            result["window_clamped"] = window_clamp
+
+        original_bytes = _wire_size(result)
+        if original_bytes <= MAX_RESULT_BYTES:
+            return result
+
+        original_rows = _metric_table_row_counts(result.get("metrics") or [])
+        stats = _metric_table_stats(result.get("metrics") or [])
+        original_granularity = granularity
+        base_aggregation = aggregation if aggregation != "none" else "avg"
+        attempts: list[tuple[str, int]] = []
+        # Re-run through the SAME service that computes `avg` / `sum` / ISO
+        # buckets, so a downsampled mean is not a second arithmetic path.
+        # Only strictly COARSER buckets may follow: day -> week -> month,
+        # week -> month, while `month` and `weekday` (already <=7 rows) go
+        # straight to statistics-only. Retries pass `fresh=False` to reuse the
+        # cache just refreshed by the initial read.
+        coarser_steps: tuple[str, ...]
+        if original_granularity == "day":
+            coarser_steps = ("week", "month")
+        elif original_granularity == "week":
+            coarser_steps = ("month",)
+        else:
+            coarser_steps = ()
+
+        for coarse in coarser_steps:
+            candidate = await read(
+                days_value=applied_days,
+                granularity_value=coarse,
+                aggregation_value=base_aggregation,
+                fresh_value=False,
+            )
+            candidate["requested_days"] = requested_days
+            candidate["applied_days"] = applied_days
+            if window_clamp is not None:
+                candidate["window_clamped"] = window_clamp
+            candidate["downsampled"] = True
+            candidate["downsample"] = {
+                "mode": "coarser_granularity",
+                "from_granularity": original_granularity,
+                "to_granularity": coarse,
+                "aggregation": base_aggregation,
+                "original_bytes": original_bytes,
+                "returned_bytes": 0,
+                "original_rows": original_rows,
+                "series_stats": stats,
+                "note": (
+                    f"The {original_granularity}-granularity answer was too large for one "
+                    f"tool result, so it was aggregated into {coarse} buckets "
+                    f"(values: {base_aggregation}; series_stats describes the complete "
+                    "original rows). Pass a narrower `since` / `until`, fewer `series`, "
+                    'or `granularity="day"` with a short window to see individual days.'
+                ),
+            }
+            # Measure AFTER attaching `downsampled` / `downsample` (and demo
+            # watermark if active) so `_bounded` cannot still reject the answer.
+            candidate_bytes = _wire_size(candidate)
+            candidate["downsample"]["returned_bytes"] = candidate_bytes
+            candidate_bytes = _wire_size(candidate)
+            candidate["downsample"]["returned_bytes"] = candidate_bytes
+            attempts.append((coarse, candidate_bytes))
+            if candidate_bytes <= MAX_RESULT_BYTES:
+                return candidate
+
+        downsample = {
+            "mode": "summary_only",
+            "from_granularity": original_granularity,
+            "to_granularity": "summary_only",
+            "aggregation": base_aggregation,
+            "original_bytes": original_bytes,
+            "attempts": attempts,
+            "original_rows": original_rows,
+            "series_stats": stats,
+            "note": (
+                "Even coarser buckets overflow one tool result. This is a statistics-only "
+                "answer over the same window; pass a narrower `since` / `until` or "
+                "fewer `series` to receive rows."
+            ),
+        }
+        return _metric_summary_only(result, stats, downsample, wire_size=_wire_size)
 
     @tool(title="Intraday samples", annotations=_read_only_tool())
     async def get_intraday(

@@ -5,8 +5,12 @@ from typing import Any
 
 import pytest
 
-import vaultbeat_mcp_local.cli as cli
-from vaultbeat_mcp_local.mcp_server import _normalize_http_path, _normalize_transport, run_mcp_server
+from vaultbeat_mcp_local import cli
+from vaultbeat_mcp_local.mcp_server import (
+    _normalize_http_path,
+    _normalize_transport,
+    run_mcp_server,
+)
 from vaultbeat_mcp_local.service import VaultbeatLocalService
 from vaultbeat_mcp_local.store import ConfigStore
 
@@ -473,6 +477,6 @@ def test_doctor_lists_every_empty_kind_when_one_is_app_gated(
     cli.main(["--config", str(tmp_path / "config.json"), "doctor"])
     out = capsys.readouterr().out
 
-    assert "strength — one possible cause" in out
+    assert "strength - one possible cause" in out
     assert "also no data yet: water" in out
     assert "data types present" not in out

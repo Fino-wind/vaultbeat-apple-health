@@ -180,14 +180,14 @@ def _emit_qr_drawing(drawing: str) -> bool:
             sys.stdout.flush()
             buffer.write(drawing.encode("utf-8"))
             buffer.flush()
-        except Exception:
+        except Exception:  # noqa: BLE001 - stdout is a host-supplied object; any failure means "not drawn"
             return False
         return True
 
     try:
         sys.stdout.write(drawing)
         sys.stdout.flush()
-    except Exception:
+    except Exception:  # noqa: BLE001 - same stdout boundary as the byte path above
         return False
     return True
 
@@ -283,10 +283,10 @@ def _print_capabilities(caps: dict[str, Any]) -> None:
             print()
             print("[WARN] Some tools have no data yet on this account:")
             print("       Most often this server was bound recently and the history")
-            print(f"       is still sealing for it — open the app and tap {RESYNC},")
+            print(f"       is still sealing for it - open the app and tap {RESYNC},")
             print("       then re-run.")
             for kind, since in sorted(gated.items()):
-                print(f"       {kind} — one possible cause is an iOS build older than {since}")
+                print(f"       {kind} - one possible cause is an iOS build older than {since}")
             # The other empty kinds belong in this same block: the `elif`
             # below never runs once one gated kind is empty, so `water` with
             # no data was missing from the terminal while the JSON had it
@@ -294,13 +294,13 @@ def _print_capabilities(caps: dict[str, Any]) -> None:
             others = [k for k in caps.get("kinds_without_data") or [] if k not in gated]
             if others:
                 print(f"       also no data yet: {', '.join(others)}")
-            print(f"       → {caps['note']}")
+            print(f"       -> {caps['note']}")
         elif caps.get("kinds_without_data"):
             # Until 2026-10-02 this branch did not exist and an account with,
             # say, no workouts at all was told "all N data types present".
             print()
             print(f"[INFO] No data yet: {', '.join(caps['kinds_without_data'])}")
-            print(f"       → {caps['note']}")
+            print(f"       -> {caps['note']}")
         else:
             print(f"[OK]   capabilities: all {len(caps.get('kinds_with_data', []))} data types present")
 
@@ -308,7 +308,7 @@ def _print_capabilities(caps: dict[str, Any]) -> None:
         if unchecked:
             print()
             print(f"[WARN] Not counted this run: {', '.join(unchecked)}")
-            print(f"       → {caps.get('not_checked_note', '')}")
+            print(f"       -> {caps.get('not_checked_note', '')}")
 
 
 def handle_doctor(args: argparse.Namespace) -> int:
@@ -327,7 +327,7 @@ def handle_doctor(args: argparse.Namespace) -> int:
             marker = "[OK]  " if check["ok"] else "[FAIL]"
             print(f"{marker} {check['name']}: {check['detail']}")
             if not check["ok"] and check.get("hint"):
-                print(f"       → {check['hint']}")
+                print(f"       -> {check['hint']}")
 
         _print_capabilities(report.get("capabilities") or {})
 
@@ -343,9 +343,9 @@ def handle_doctor(args: argparse.Namespace) -> int:
             print()
             print("[SKIP] Not attempted in this run:")
             for name, reason in sorted(skipped.items()):
-                print(f"       {name} — {reason}")
+                print(f"       {name} - {reason}")
             if report.get("next_step"):
-                print(f"       → {report['next_step']}")
+                print(f"       -> {report['next_step']}")
 
         # What was NOT checked. Printed last and unconditionally — a passing run
         # is precisely when this matters, because "All checks passed" otherwise
@@ -371,7 +371,7 @@ def handle_doctor(args: argparse.Namespace) -> int:
             else:
                 print("       This process received no Vaultbeat environment overrides.")
 
-        print("All checks passed." if report["ok"] else "Some checks failed — follow the hints above.")
+        print("All checks passed." if report["ok"] else "Some checks failed - follow the hints above.")
     return 0 if report["ok"] else 1
 
 
@@ -388,7 +388,7 @@ UPLOAD_WINDOW_LINE = (
     "Separately: what your AI can read is what the app uploads, and that is a plan "
     "boundary, not a sync that has not finished. From app 1.2.9, Pro or a live trial "
     "(yours or your partner's) uploads your whole history and Free uploads nothing; "
-    "on 1.2.8 and earlier, Free and the trial upload the last 7 days — so asking for "
+    "on 1.2.8 and earlier, Free and the trial upload the last 7 days - so asking for "
     "a month there returns a week."
 )
 
@@ -451,7 +451,7 @@ def handle_bind(args: argparse.Namespace) -> int:
         # `Exception`, not `BaseException`: Ctrl-C must still stop the command.
         try:
             _print_qr(session.qr_payload_json)
-        except Exception as exc:  # pragma: no cover - defence in depth
+        except Exception as exc:  # noqa: BLE001 - defence in depth at the stdout boundary
             print(f"(could not draw a QR code: {exc!r} - scan the payload above)")
 
     result = asyncio.run(
@@ -725,7 +725,7 @@ def _add_bind_parser(subparsers: Any) -> None:
         default="Local AI Server",
         help=(
             "Label shown in the iOS app's authorized-server list. Give each machine "
-            "its own name (e.g. 'work laptop') — otherwise every server you bind "
+            "its own name (e.g. 'work laptop') - otherwise every server you bind "
             "carries the same default and you cannot tell them apart later, "
             "including when deciding which one is safe to remove. "
             "(default: %(default)s)"
@@ -770,7 +770,7 @@ def _add_bind_parser(subparsers: Any) -> None:
         type=float,
         default=7.0,
         help=(
-            "SECONDS between checks for the scan. Lowering this is not faster — "
+            "SECONDS between checks for the scan. Lowering this is not faster - "
             "below ~6s it trips the server's rate limit and the bind fails. "
             "(default: %(default)s)"
         ),
@@ -780,7 +780,7 @@ def _add_bind_parser(subparsers: Any) -> None:
         action="store_true",
         help=(
             "Print the pairing payload as text only, without the QR block. For "
-            "terminals that mangle block characters — scan it from another device "
+            "terminals that mangle block characters - scan it from another device "
             "or paste it manually."
         ),
     )
@@ -809,7 +809,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Serve SYNTHETIC health records instead of reading a real account. No "
             "binding, no network, no decryption; write commands refuse. For trying "
             "the tools out or reproducing a bug without handing over a key. Applies "
-            "to this invocation only — equivalent to setting VAULTBEAT_DEMO=1."
+            "to this invocation only - equivalent to setting VAULTBEAT_DEMO=1."
         ),
     )
 
@@ -931,7 +931,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return int(args.func(args))
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - top-level CLI handler: report, never a stack trace
         # Always name the exception type. Several failures this CLI actually hits
         # stringify to nothing — `httpx.ReadTimeout` is the worst of them, and it
         # is also the most common (Supabase edge cold starts). Printing only

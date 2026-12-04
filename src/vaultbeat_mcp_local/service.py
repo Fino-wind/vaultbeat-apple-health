@@ -10,21 +10,25 @@ import re
 import secrets
 import time
 from collections import Counter
-from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone, tzinfo
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+from typing import Any, ClassVar, Protocol, TypeVar, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Protocol, TypeVar
 
 from vaultbeat_mcp_local.analysis import (
     SERIES,
     compare_periods,
     correlate,
     daily_series,
-    excluded_days as series_excluded_days,
-    lookup as series_lookup,
     series_catalog,
     trend,
+)
+from vaultbeat_mcp_local.analysis import (
+    excluded_days as series_excluded_days,
+)
+from vaultbeat_mcp_local.analysis import (
+    lookup as series_lookup,
 )
 from vaultbeat_mcp_local.app_paths import AUTHORIZED_SERVERS, CONNECT_SERVER, HEALTH_ACCESS, RESYNC
 from vaultbeat_mcp_local.cache import LocalRecordCache
@@ -57,7 +61,6 @@ from vaultbeat_mcp_local.store import (
     now_iso,
 )
 from vaultbeat_mcp_local.telemetry import telemetry_opt_out_reason
-
 
 _LOG = logging.getLogger("vaultbeat_mcp_local.service")
 
@@ -1567,7 +1570,7 @@ def _symptom_wire_instant(value: datetime) -> str:
     """UTC, whole seconds, trailing Z — the form the app's own encoder writes, so
     an entry the app re-saves reads back byte-for-byte in the same shape."""
 
-    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    return value.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _wire_instant_or_none(value: Any) -> datetime | None:
@@ -1581,10 +1584,10 @@ def _wire_instant_or_none(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(value.strip())
     except ValueError:
         return None
-    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _entry_stamps(
@@ -1605,10 +1608,10 @@ def _entry_stamps(
     instants — the app does — while string comparison here said the opposite.
     """
 
-    stamp = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).replace(microsecond=0)
+    stamp = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
     previous = _wire_instant_or_none(updated_at)
     if previous is not None and previous >= stamp:
-        stamp = previous.astimezone(timezone.utc).replace(microsecond=0) + timedelta(seconds=1)
+        stamp = previous.astimezone(UTC).replace(microsecond=0) + timedelta(seconds=1)
     created = _wire_instant_or_none(created_at)
     return (_symptom_wire_instant(created) if created else _symptom_wire_instant(stamp)), _symptom_wire_instant(stamp)
 
@@ -1729,7 +1732,7 @@ def _validate_symptom_fields(
     else:
         raise VaultbeatArgumentRefusedError("give onset_at (when it began) or date (the day it happened)")
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     if onset_instant is not None and onset_instant > now + timedelta(minutes=5):
         raise VaultbeatArgumentRefusedError("onset_at is in the future")
     if end_instant is not None and end_instant > now + timedelta(minutes=5):
@@ -2268,13 +2271,8 @@ def parse_food(payload: Any, *, owner_user_id: str | None = None) -> FoodRecord:
     )
 
 
-def summarize_food(entries: list[FoodRecord], *, limit_days: int | None = None) -> dict[str, Any]:
-    """Recent food-intake logs, newest day first.
-
-    Dedup by entry_id (newest updated_at wins — an edit upserts the same blob id,
-    or writes a version row of its own: GitHub #93).
-    Pass `limit_days` to keep only the most recent N days after dedup.
-    """
+def _dedup_food_entries(entries: list[FoodRecord]) -> list[FoodRecord]:
+    """Keep the newest version row per `entry_id` (GitHub #93), newest day first."""
 
     by_id: dict[str, FoodRecord] = {}
     for entry in entries:
@@ -2284,8 +2282,18 @@ def summarize_food(entries: list[FoodRecord], *, limit_days: int | None = None) 
             existing.updated_at, existing.created_at
         ):
             by_id[entry.entry_id] = entry
+    return sorted(by_id.values(), key=lambda e: e.date, reverse=True)
 
-    ordered = sorted(by_id.values(), key=lambda e: e.date, reverse=True)
+
+def summarize_food(entries: list[FoodRecord], *, limit_days: int | None = None) -> dict[str, Any]:
+    """Recent food-intake logs, newest day first.
+
+    Dedup by entry_id (newest updated_at wins — an edit upserts the same blob id,
+    or writes a version row of its own: GitHub #93).
+    Pass `limit_days` to keep only the most recent N days after dedup.
+    """
+
+    ordered = _dedup_food_entries(entries)
     if limit_days is not None:
         ordered = ordered[:limit_days]
 
@@ -2343,7 +2351,7 @@ def summarize_notes(notes: list[NoteRecord], *, target_kind: str | None = None) 
 def _parse_iso8601(value: str) -> datetime:
     # iOS JSONEncoder emits ...Z; datetime.fromisoformat only learned to parse a bare
     # trailing Z in 3.11, but normalise defensively so behaviour matches the contract.
-    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return datetime.fromisoformat(value)
 
 
 #: A blob id `mcp-write-{kind}` accepts — the ids this server mints itself
@@ -2474,7 +2482,7 @@ def _local_date_fields(iso: str | None, *, with_time: bool = False) -> dict[str,
     except ValueError:
         return {}
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     local = parsed.astimezone()  # the offset in force AT that instant — see `_local_midnight`
     fields: dict[str, Any] = {"local_date": local.date().isoformat()}
     if with_time:
@@ -2588,7 +2596,7 @@ def _select_owner(records: list[Any], owner: str | None) -> list[Any]:
 
 
 def _attach_owner_guard(
-    summary: dict[str, Any], records: list["DecryptedRecord"], owner: str | None
+    summary: dict[str, Any], records: list[DecryptedRecord], owner: str | None
 ) -> dict[str, Any]:
     """Flag cross-user mixing when the caller did not filter by owner.
 
@@ -2663,11 +2671,14 @@ _COVERAGE_NOTE = (
     "limit-shaped window as all their data (`total_available` is the pre-cut count, "
     "in `total_available_unit` — samples on the dense kinds, not days). "
     "`window_satisfied` is true only when you got everything you asked for AND "
-    "nothing older is withheld. `more_available: false` with a short history really "
-    "is all this server holds — a freshly paired server may still be sealing its "
-    "copy, and an account with no membership or live trial uploads nothing new "
-    "from app 1.2.9 (its last 7 days on app 1.2.8 and earlier). None of this is a "
-    "quality judgement."
+    "nothing older is withheld. `cut_within_range` appears when a `limit` was "
+    "passed WITH a date window: true means rows INSIDE the window you asked for "
+    "were cut, which `more_available` cannot report — re-read with a larger limit "
+    "before calling the result the whole window. `more_available: false` with a "
+    "short history really is all this server holds — a freshly paired server may "
+    "still be sealing its copy, and an account with no membership or live trial "
+    "uploads nothing new from app 1.2.9 (its last 7 days on app 1.2.8 and earlier). "
+    "None of this is a quality judgement."
 )
 
 
@@ -3574,7 +3585,7 @@ def _local_midnight_iso(day: date) -> str:
     assumption as that function; see its docstring.
     """
 
-    return _local_midnight(day).astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return _local_midnight(day).astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _local_midnight(day: date) -> datetime:
@@ -3653,6 +3664,107 @@ _FOOD_NUTRITION_KEYS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+#: The four structured nutrition fields a food item may carry (GitHub #157).
+_FOOD_NUTRIENT_FIELDS = tuple(key for key, _aliases in _FOOD_NUTRITION_KEYS)
+
+
+def _food_totals(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per-meal / per-day sums of the structured nutrition fields.
+
+    `None` for a field NO item carried — never a fabricated 0, which would read
+    as "this meal had no calories" instead of "nobody estimated it". The counts
+    say how many items were estimated at all, so a total over 3 of 8 items is
+    legible rather than looking complete.
+    """
+
+    sums = {field: 0.0 for field in _FOOD_NUTRIENT_FIELDS}
+    present = {field: False for field in _FOOD_NUTRIENT_FIELDS}
+    items_with_nutrition = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        has_any = False
+        for field in _FOOD_NUTRIENT_FIELDS:
+            value = item.get(field)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                sums[field] += float(value)
+                present[field] = True
+                has_any = True
+        if has_any:
+            items_with_nutrition += 1
+    totals: dict[str, Any] = {
+        field: (round(sums[field], 2) if present[field] else None)
+        for field in _FOOD_NUTRIENT_FIELDS
+    }
+    totals["items_with_nutrition"] = items_with_nutrition
+    totals["items_without_nutrition"] = len(items) - items_with_nutrition
+    return totals
+
+
+def compact_food_day(day: dict[str, Any]) -> dict[str, Any]:
+    """One logged day as the `get_food_log(compact=True)` row (GitHub #157).
+
+    Keeps what a weekly review needs — the day, meal names, the foods, and the
+    per-meal and per-day totals — and drops the long free-text fields (item and
+    meal notes, the day note). The item COUNT and `note_present` survive so the
+    caller knows there IS long text and can read it deliberately with
+    `compact=false`.
+    """
+
+    meals = [meal for meal in (day.get("meals") or []) if isinstance(meal, dict)]
+    all_items: list[dict[str, Any]] = []
+    compact_meals: list[dict[str, Any]] = []
+    for meal in meals:
+        items = [item for item in (meal.get("items") or []) if isinstance(item, dict)]
+        all_items.extend(items)
+        compact_meals.append(
+            {
+                "name": meal.get("name"),
+                "timeOfDay": meal.get("timeOfDay"),
+                "item_count": len(items),
+                "foods": [str(item.get("food")) for item in items if item.get("food") is not None],
+                "totals": _food_totals(items),
+                "note_present": bool(meal.get("note")),
+            }
+        )
+    note = day.get("note")
+    return {
+        "entry_id": day.get("entry_id"),
+        "date": day.get("date"),
+        "meal_count": len(meals),
+        "item_count": len(all_items),
+        "totals": _food_totals(all_items),
+        "meals": compact_meals,
+        "note_present": bool(note),
+        "note_characters": len(note) if isinstance(note, str) else 0,
+    }
+
+
+def _compact_food_write_receipt(plaintext: dict[str, Any]) -> dict[str, Any]:
+    """The `read_back.as_written` object without the full day it just sent."""
+
+    meals = [meal for meal in (plaintext.get("meals") or []) if isinstance(meal, dict)]
+    items = [
+        item
+        for meal in meals
+        for item in (meal.get("items") or [])
+        if isinstance(item, dict)
+    ]
+    raw_date = plaintext.get("date")
+    local_date = (
+        _local_date_fields(raw_date).get("local_date", raw_date)
+        if isinstance(raw_date, str)
+        else raw_date
+    )
+    return {
+        "entryID": plaintext.get("entryID"),
+        "date": local_date,
+        "meal_count": len(meals),
+        "item_count": len(items),
+        "totals": _food_totals(items),
+    }
+
+
 def _normalize_food_meals(meals: Any) -> list[dict[str, Any]]:
     """Validate + coerce agent-supplied meals into the iOS wire shape.
 
@@ -3697,12 +3809,20 @@ def _normalize_food_meals(meals: Any) -> list[dict[str, Any]]:
                     value = item.get(alias)
                     if value is None:
                         continue
+                    if isinstance(value, bool):
+                        raise VaultbeatArgumentRefusedError(
+                            f"item {food!r} has a non-numeric {alias}: {value!r}"
+                        )
                     try:
                         number = float(value)
                     except (TypeError, ValueError) as error:
                         raise VaultbeatArgumentRefusedError(
                             f"item {food!r} has a non-numeric {alias}: {value!r}"
                         ) from error
+                    if not math.isfinite(number):
+                        raise VaultbeatArgumentRefusedError(
+                            f"item {food!r} has a non-finite {alias}: {value!r}"
+                        )
                     if number < 0:
                         raise VaultbeatArgumentRefusedError(f"item {food!r} has a negative {alias}")
                     out_item[out_key] = number
@@ -3754,8 +3874,11 @@ def detect_ovulation_from_wrist_temp(
         if baseline is None:  # unreachable: the slice is always BASELINE_POINTS long
             continue
         run = series[index:index + _OVULATION_SUSTAINED_POINTS]
-        if all(v >= baseline + _OVULATION_SHIFT_THRESHOLD_C for _, v in run) and (
-            (run[-1][0] - run[0][0]).days < _OVULATION_SUSTAINED_MAX_SPAN_DAYS
+        pre_shift_gap_days = (run[0][0] - series[index - 1][0]).days
+        if (
+            pre_shift_gap_days <= 2
+            and all(v >= baseline + _OVULATION_SHIFT_THRESHOLD_C for _, v in run)
+            and (run[-1][0] - run[0][0]).days < _OVULATION_SUSTAINED_MAX_SPAN_DAYS
         ):
             return run[0][0] - timedelta(days=1)
     return None
@@ -3855,6 +3978,24 @@ def _source_label(source_id: str) -> str:
     return parts[-1] if parts else lowered or "unknown"
 
 
+_MOTION_EXTENSION_SOURCE_ID = "com.vaultbeat.motion-extension"
+
+
+def _is_motion_extension_sample(
+    sample: dict[str, Any],
+    motion_ext: dict[str, Any] | None,
+) -> bool:
+    """True when a sleep sample is the phone-motion tail appended after a Watch cut-off (#144)."""
+    if sample.get("sourceID") == _MOTION_EXTENSION_SOURCE_ID:
+        return True
+    return (
+        isinstance(motion_ext, dict)
+        and sample.get("stage") == "asleepUnspecified"
+        and sample.get("startDate") == motion_ext.get("startDate")
+        and sample.get("endDate") == motion_ext.get("endDate")
+    )
+
+
 def _sleep_source(samples: list[dict[str, Any]], provenance: str | None = None) -> str | None:
     """The source that wrote most of a night's asleep time.
 
@@ -3867,11 +4008,11 @@ def _sleep_source(samples: list[dict[str, Any]], provenance: str | None = None) 
     seconds: dict[str, float] = {}
     for sample in samples:
         sid = sample.get("sourceID")
-        if not sid or not str(sample.get("stage", "")).startswith("asleep"):
+        if not sid or sid == _MOTION_EXTENSION_SOURCE_ID or not str(sample.get("stage", "")).startswith("asleep"):
             continue
         try:
-            t0 = datetime.fromisoformat(sample["startDate"].replace("Z", "+00:00"))
-            t1 = datetime.fromisoformat(sample["endDate"].replace("Z", "+00:00"))
+            t0 = datetime.fromisoformat(sample["startDate"])
+            t1 = datetime.fromisoformat(sample["endDate"])
         except (KeyError, TypeError, ValueError, AttributeError):
             continue
         label = _source_label(str(sid))
@@ -3942,12 +4083,28 @@ def _parse_period(value: str, name: str) -> tuple[str | None, str | None, dict[s
     return _parse_day_range(left.strip() or None, right.strip() or None)
 
 
-def _apply_range_coverage(result: dict[str, Any], since: str | None, until: str | None) -> None:
+def _apply_range_coverage(
+    result: dict[str, Any],
+    since: str | None,
+    until: str | None,
+    *,
+    window_rows: int | None = None,
+    returned_rows: int | None = None,
+) -> None:
     """After a calendar-window read: say which window, and fix `more_available`.
 
     The window, not a row count, bounded this read — so "older days exist" is
     whether history starts before the window's first day, and `window_satisfied`
     (which answers "did I get the count I asked for") has no count to answer.
+
+    `window_rows` / `returned_rows` are for the tools that accept a `limit`
+    ALONGSIDE `since` / `until`. Before GitHub #87 a limit that cut rows inside
+    the window left no trace: `more_available` measures history OLDER than the
+    window's start, so it stayed false while the middle of the requested window
+    was missing, and `window_satisfied` was nulled — the one reading an agent
+    cannot recover from by asking for more history. When the counts differ the
+    block now says so explicitly (`cut_within_range`, the two counts and the
+    number of rows the limit hid) instead of silently overwriting them.
     """
 
     if not (since or until):
@@ -3965,6 +4122,23 @@ def _apply_range_coverage(result: dict[str, Any], since: str | None, until: str 
         coverage["window_satisfied"] = None
         coverage["requested"] = None
         coverage["requested_unit"] = "date range"
+        if window_rows is not None and returned_rows is not None:
+            cut = max(window_rows - returned_rows, 0)
+            coverage["rows_in_window"] = window_rows
+            coverage["rows_returned"] = returned_rows
+            coverage["cut_within_range"] = cut > 0
+            coverage["rows_cut_within_range"] = cut
+            # Only `False` when we KNOW rows were hidden. Without a cut the
+            # question "did the count satisfy you" still has no count to answer,
+            # and `more_available` keeps its own meaning (history before `since`).
+            if cut:
+                coverage["window_satisfied"] = False
+                coverage["cut_note"] = (
+                    f"This window held {window_rows} rows before your `limit`; "
+                    f"{returned_rows} came back and {cut} were cut from INSIDE the "
+                    "window. Do not describe the result as the whole window — "
+                    "re-read with a larger `limit` (or without it) for the rest."
+                )
 
 
 def _hoist_common_exclusions(metrics: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4091,7 +4265,7 @@ def _session_local_date(session: dict[str, Any], session_date_utc: datetime) -> 
     number, not the identifier). Without a stamp: this machine's zone, as before."""
     offset = session.get("timeZoneUTCOffsetSeconds")
     if isinstance(offset, int) and not isinstance(offset, bool) and abs(offset) <= 18 * 3600:
-        return (session_date_utc.astimezone(timezone.utc) + timedelta(seconds=offset)).strftime("%Y-%m-%d")
+        return (session_date_utc.astimezone(UTC) + timedelta(seconds=offset)).strftime("%Y-%m-%d")
     return session_date_utc.astimezone().strftime("%Y-%m-%d")
 
 
@@ -4109,10 +4283,10 @@ def _clock_minutes(local_iso: str, midnight: datetime) -> int | None:
         return None
 
 
-def _clock_label(minutes: int | float | None) -> str | None:
+def _clock_label(minutes: float | None) -> str | None:
     if minutes is None:
         return None
-    total = int(round(minutes)) % 1440
+    total = round(minutes) % 1440
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
@@ -4130,6 +4304,31 @@ def _night_clock(night: dict[str, Any]) -> tuple[int | None, int | None, int | N
     return bed_min, wake_min, mid_min
 
 
+def _sleep_night_flags(
+    night: dict[str, Any],
+    *,
+    asleep: int | None,
+    bed_min: int | None,
+    staged: bool,
+    in_bed_only: bool,
+    motion_extended: bool,
+) -> dict[str, Any]:
+    """Night-level exclusion flags read by `SeriesSpec.exclude_when` and `_sleep_nights_table`."""
+    return {
+        "has_stage_detail": staged,
+        "is_in_bed_only": in_bed_only,
+        "no_stage_detail": not staged,
+        "daytime_main_sleep": bed_min is not None and bed_min >= _DAYTIME_START_MIN,
+        "short_unstaged": _is_short_unstaged(asleep, staged=staged, in_bed_only=in_bed_only),
+        "motion_inferred": night.get("source") == "motion-inferred",
+        # Watch cut off mid-night and extended by phone motion (#144).
+        "motion_extended": motion_extended,
+        "measured_asleep_minutes": night.get("measured_asleep_minutes"),
+        "motion_extension_minutes": night.get("motion_extension_minutes"),
+        "owner_user_id": night.get("owner_user_id"),
+    }
+
+
 def sleep_night_row(night: dict[str, Any]) -> dict[str, Any]:
     """One night as the flat record the sleep series and `get_sleep_nights` read.
 
@@ -4143,6 +4342,7 @@ def sleep_night_row(night: dict[str, Any]) -> dict[str, Any]:
     stages = night.get("stage_minutes") or {}
     in_bed_only = bool(night.get("is_in_bed_only"))
     staged = bool(night.get("has_stage_detail")) and not in_bed_only
+    motion_extended = bool(night.get("motion_extended"))
     asleep = None if in_bed_only else night.get("total_sleep_minutes")
 
     bed_min, wake_min, mid_min = _night_clock(night)
@@ -4153,7 +4353,10 @@ def sleep_night_row(night: dict[str, Any]) -> dict[str, Any]:
     deep, rem = stage("asleepDeep"), stage("asleepREM")
 
     def share(part: int | None) -> float | None:
-        if part is None or not asleep:
+        # On a motion-extended night (#144), the tail has no stage sensor:
+        # dividing measured deep/REM by total (measured + estimated) would
+        # falsely halve stage shares, so report None honestly.
+        if motion_extended or part is None or not asleep:
             return None
         return round(100.0 * part / float(asleep), 1)
 
@@ -4189,22 +4392,14 @@ def sleep_night_row(night: dict[str, Any]) -> dict[str, Any]:
         ),
         "other_sleep": night.get("other_sleep") or [],
         "in_bed_minutes": night.get("in_bed_minutes"),
-        "has_stage_detail": staged,
-        "is_in_bed_only": in_bed_only,
-        "no_stage_detail": not staged,
-        # The day's only sleep began at or after 08:00 and ended that day: a nap.
-        # Kept in the table; out of the clock series (one 12:34 "bedtime" moved
-        # a month's average past 03:30, see `_DAYTIME_START_MIN`) and, since
-        # 2026-10-03, out of the duration series — owner: a nap is not a night,
-        # but it stays visible (`excluded_days` names it with times and minutes).
-        "daytime_main_sleep": bed_min is not None and bed_min >= _DAYTIME_START_MIN,
-        "short_unstaged": _is_short_unstaged(asleep, staged=staged, in_bed_only=in_bed_only),
-        # Guessed from the phone lying still, not measured by a wearable. Kept in
-        # the table; left out of the sleep series, because stillness is not
-        # sleep and the guess runs long (real data: 474 min on average against
-        # 434 for the Watch nights around them).
-        "motion_inferred": night.get("source") == "motion-inferred",
-        "owner_user_id": night.get("owner_user_id"),
+        **_sleep_night_flags(
+            night,
+            asleep=asleep,
+            bed_min=bed_min,
+            staged=staged,
+            in_bed_only=in_bed_only,
+            motion_extended=motion_extended,
+        ),
     }
 
 
@@ -4575,7 +4770,7 @@ class VaultbeatLocalService:
         except ValueError:
             return None
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=timezone.utc)
+            parsed = parsed.replace(tzinfo=UTC)
         return parsed
 
     @classmethod
@@ -4594,7 +4789,7 @@ class VaultbeatLocalService:
         """
         if not config.is_bound or not config.trial_ends_at:
             return None
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         deadline = cls._trial_deadline(config.trial_ends_at)
         block: dict[str, Any] = {
             "phase_at_pairing": "trial",
@@ -4618,7 +4813,7 @@ class VaultbeatLocalService:
             block["days_left"] = days_left
             when = "today" if days_left == 0 else f"in {days_left} day(s)"
             block["note"] = (
-                "A 3-day trial of the AI interface was running when this "
+                "A trial of the AI interface was running when this "
                 "server paired; "
                 f"it ends {deadline.date().isoformat()} ({when}). This is a "
                 "snapshot from pairing time — a Pro purchase made in the iOS app "
@@ -4654,11 +4849,11 @@ class VaultbeatLocalService:
         deadline = self._trial_deadline(self._last_bound_trial_ends_at)
         if deadline is None:
             return None
-        moment = now or datetime.now(timezone.utc)
+        moment = now or datetime.now(UTC)
         if not (moment <= deadline <= moment + timedelta(hours=24)):
             return None
         return (
-            "Heads-up worth passing to the user: the 3-day AI-interface trial "
+            "Heads-up worth passing to the user: the AI-interface trial "
             "recorded when this Vaultbeat server paired ends within the next "
             f"day ({self._last_bound_trial_ends_at}). After that, reads return "
             "a trial-expired refusal until Pro is active in the Vaultbeat iOS "
@@ -5126,9 +5321,9 @@ class VaultbeatLocalService:
             # down for two days.) The kind named is the one THIS call asked for,
             # not the server's echo of it (Anti-pattern 23).
             return [], [
-                f"unsupported_metric:{metric_type or 'unknown'} — the Vaultbeat cloud "
+                (f"unsupported_metric:{metric_type or 'unknown'} — the Vaultbeat cloud "
                 "has not been updated to serve this data type yet; every other "
-                "data type is unaffected"
+                "data type is unaffected")
             ]
         records = []
         errors: list[str] = []
@@ -5169,8 +5364,8 @@ class VaultbeatLocalService:
             # refresh reported_at).
             try:
                 await self._client(config).report_decrypt_failures(server_token, items=undecryptable)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - a report must never surface as a read failure
+                _LOG.debug("report_decrypt_failures failed, will retry on a later read: %r", exc)
 
         if metric_type is not None:
             # Defensive filter: also correct against pre-metric_type edge deploys.
@@ -5311,8 +5506,7 @@ class VaultbeatLocalService:
             except (TypeError, ValueError):
                 return None
             total += value
-            if value > largest:
-                largest = value
+            largest = max(largest, value)
         return {
             "count": len(blob_xmins),
             "max_xmin": str(largest),
@@ -5387,7 +5581,7 @@ class VaultbeatLocalService:
         def _to_local_iso(raw: str, zone: tzinfo | None = None) -> str:
             try:
                 return datetime.fromisoformat(
-                    raw.replace("Z", "+00:00")
+                    raw
                 ).astimezone(zone).strftime("%Y-%m-%dT%H:%M:%S")
             except (ValueError, TypeError, AttributeError):
                 return raw
@@ -5395,14 +5589,14 @@ class VaultbeatLocalService:
         def _to_local_short(raw: str, zone: tzinfo | None = None) -> str:
             try:
                 return datetime.fromisoformat(
-                    raw.replace("Z", "+00:00")
+                    raw
                 ).astimezone(zone).strftime("%Y-%m-%dT%H:%M")
             except (ValueError, TypeError, AttributeError):
                 return raw
 
         def _stage_at(ts_utc: str, stage_intervals: list[tuple[float, float, str]]) -> str:
             try:
-                t = datetime.fromisoformat(ts_utc.replace("Z", "+00:00")).timestamp()
+                t = datetime.fromisoformat(ts_utc).timestamp()
             except (ValueError, TypeError):
                 return "unknown"
             # `inBed` spans the whole night and sorts first, so first-match
@@ -5432,17 +5626,27 @@ class VaultbeatLocalService:
                 actual_sleep_stages = {
                     "asleepCore", "asleepDeep", "asleepREM", "asleepUnspecified"
                 }
+                staged_sleep_stages = {"asleepCore", "asleepDeep", "asleepREM"}
+                motion_ext_raw = session.get("motionExtension")
+                motion_ext = motion_ext_raw if isinstance(motion_ext_raw, dict) else None
+                measured_samples = [
+                    s for s in samples if not _is_motion_extension_sample(s, motion_ext)
+                ]
                 distinct_actual = {
-                    s.get("stage") for s in samples
+                    s.get("stage") for s in measured_samples
                     if s.get("stage") in actual_sleep_stages
                 }
-                has_stage_detail = len(distinct_actual) >= 2
+                distinct_staged = {
+                    s.get("stage") for s in measured_samples
+                    if s.get("stage") in staged_sleep_stages
+                }
+                has_stage_detail = len(distinct_staged) >= 2
                 is_in_bed_only = len(distinct_actual) == 0
 
                 zone = _session_zone(session)
                 sd_raw = session.get("sessionDate", "")
                 try:
-                    sd_utc = datetime.fromisoformat(sd_raw.replace("Z", "+00:00"))
+                    sd_utc = datetime.fromisoformat(sd_raw)
                     local_date = _session_local_date(session, sd_utc)
                 except (ValueError, TypeError):
                     local_date = sd_raw[:10] if sd_raw else ""
@@ -5459,16 +5663,19 @@ class VaultbeatLocalService:
                 # night on average (2026-07-27).
                 stage_intervals: list[tuple[float, float, str]] = []
                 stage_seconds: dict[str, float] = {}
+                measured_sleep_seconds = 0.0
                 malformed_samples = 0
                 last_sample_error: Exception | None = None
                 for s in samples:
                     try:
-                        t0 = datetime.fromisoformat(s["startDate"].replace("Z", "+00:00"))
-                        t1 = datetime.fromisoformat(s["endDate"].replace("Z", "+00:00"))
+                        t0 = datetime.fromisoformat(s["startDate"])
+                        t1 = datetime.fromisoformat(s["endDate"])
                         stg = s.get("stage", "unknown")
                         stage_intervals.append((t0.timestamp(), t1.timestamp(), stg))
                         secs = max((t1 - t0).total_seconds(), 0.0)
                         stage_seconds[stg] = stage_seconds.get(stg, 0.0) + secs
+                        if stg in actual_sleep_stages and not _is_motion_extension_sample(s, motion_ext):
+                            measured_sleep_seconds += secs
                     except (ValueError, TypeError, KeyError, AttributeError) as sample_error:
                         malformed_samples += 1
                         last_sample_error = sample_error
@@ -5483,6 +5690,25 @@ class VaultbeatLocalService:
                 }
                 total_sleep_min = sum(
                     v for k, v in stage_minutes.items() if k in actual_sleep_stages
+                )
+                motion_extension_out: dict[str, str] | None = None
+                motion_extension_minutes: int | None = None
+                if motion_ext is not None:
+                    try:
+                        ext_t0 = datetime.fromisoformat(str(motion_ext["startDate"]))
+                        ext_t1 = datetime.fromisoformat(str(motion_ext["endDate"]))
+                        if ext_t1 > ext_t0:
+                            motion_extension_minutes = int((ext_t1 - ext_t0).total_seconds() / 60)
+                            motion_extension_out = {
+                                "start": _to_local_short(str(motion_ext["startDate"]), zone),
+                                "end": _to_local_short(str(motion_ext["endDate"]), zone),
+                            }
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        motion_extension_out = None
+                        motion_extension_minutes = None
+                motion_extended = motion_extension_out is not None
+                measured_asleep_minutes = (
+                    int(measured_sleep_seconds / 60) if motion_extended else None
                 )
                 stage_intervals.sort(key=lambda x: x[0])
 
@@ -5596,6 +5822,10 @@ class VaultbeatLocalService:
                     ),
                     "sleep_hr_samples": len(asleep_hr),
                     "source": night_source,
+                    "motion_extended": motion_extended,
+                    "measured_asleep_minutes": measured_asleep_minutes,
+                    "motion_extension_minutes": motion_extension_minutes,
+                    "motion_extension": motion_extension_out,
                     "awakenings": awakenings if has_stage_detail else None,
                     "longest_sleep_bout_minutes": longest_bout if has_stage_detail else None,
                     "hr_samples": len(hrs),
@@ -5651,6 +5881,9 @@ class VaultbeatLocalService:
                 n for n in result_nights
                 if (since is None or n["local_date"] >= since) and (until is None or n["local_date"] <= until)
             ]
+        # GitHub #87: both counts, taken around the cut, so a limit that hid
+        # rows INSIDE the requested window is visible instead of nulled.
+        window_rows = len(result_nights)
         if limit is not None:
             result_nights = result_nights[:limit]
 
@@ -5670,7 +5903,9 @@ class VaultbeatLocalService:
             "timeline_included": include_timeline,
         }
         _attach_coverage(summary, rows=result_nights, requested=limit, unit="nights", total_available=_avail, oldest_raw=_oldest)
-        _apply_range_coverage(summary, since, until)
+        _apply_range_coverage(
+            summary, since, until, window_rows=window_rows, returned_rows=len(result_nights)
+        )
         _attach_errors(summary, errors)
         return _attach_owner_guard(summary, records, owner)
 
@@ -5696,6 +5931,11 @@ class VaultbeatLocalService:
             # the rows actually returned. `more_available` then correctly says
             # older nights exist beyond `since`.
             rows = [r for r in rows if str(r.get("local_date") or "") >= since]
+        # GitHub #87: `get_sleep_nights` takes `since` and `limit` too, and the
+        # cut lives here rather than in `sleep_detail_records` (which was read
+        # unfiltered above). Without this pair a limit that hid nights inside
+        # the window was invisible.
+        window_rows = len(rows)
         if limit is not None:
             rows = rows[:limit]
         summary: dict[str, Any] = {"nights": rows, "count": len(rows)}
@@ -5705,6 +5945,11 @@ class VaultbeatLocalService:
             if len(sources) > 1:
                 summary["source_note"] = SLEEP_SOURCE_NOTE
         _attach_coverage(summary, rows=rows, requested=limit, unit="nights", total_available=avail, oldest_raw=oldest)
+        # `sleep_nights` previously never called this: `since` was applied but
+        # the response carried no `range`, so the window itself was invisible.
+        _apply_range_coverage(
+            summary, since, None, window_rows=window_rows, returned_rows=len(rows)
+        )
         errors = list(detail.get("errors") or [])
         _attach_errors(summary, errors)
         for key in ("mixed_owners", "owner_user_id_prefixes", "warning"):
@@ -6172,7 +6417,7 @@ class VaultbeatLocalService:
         # Today is still accumulating, so it is short for a reason that says
         # nothing about the Watch — excluded alongside the genuinely incomplete
         # days rather than lumped in with them.
-        today_key = _local_calendar_day(datetime.now(timezone.utc)).isoformat()
+        today_key = _local_calendar_day(datetime.now(UTC)).isoformat()
         latest_day: dict[str, Any] | None = daily[0] if daily else None
         full_days = [d for d in daily if not d["incomplete"] and str(d["day"]) != today_key]
         avg_daily: float | None = (
@@ -6310,7 +6555,7 @@ class VaultbeatLocalService:
         # down to 2136, a distortion the size of an entire diet deficit. It
         # stays in `days` (callers may want the live number) but is flagged
         # and excluded from the average.
-        today_key = _local_calendar_day(datetime.now(timezone.utc)).isoformat()
+        today_key = _local_calendar_day(datetime.now(UTC)).isoformat()
 
         out = []
         for day in all_days:
@@ -6636,6 +6881,9 @@ class VaultbeatLocalService:
                 r for r in merged
                 if (since is None or r.local_date >= since) and (until is None or r.local_date <= until)
             ]
+        # GitHub #87: remember what the window held before `limit` cuts it, or
+        # a page from the middle of a quarter reads as the whole quarter.
+        window_rows = len(merged)
         kept, _, _ = _cut_newest_by_with_span(merged, limit, key=lambda r: r.sort_key())
         summary = summarize_state_of_mind(kept)
         rows = [row for o in summary["owners"] for row in o["records"]]
@@ -6647,7 +6895,9 @@ class VaultbeatLocalService:
             total_available=available,
             oldest_raw=oldest.split("|", 1)[0] if oldest else None,
         )
-        _apply_range_coverage(summary, since, until)
+        _apply_range_coverage(
+            summary, since, until, window_rows=window_rows, returned_rows=len(rows)
+        )
         return _attach_errors(summary, errors)
 
     async def notes_summary(
@@ -6920,6 +7170,7 @@ class VaultbeatLocalService:
         fresh: bool = False,
         since: str | None = None,
         until: str | None = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Return recent daily food-intake logs with per-day meals + items.
 
@@ -6946,6 +7197,11 @@ class VaultbeatLocalService:
                 entries.append(parse_food(record.payload, owner_user_id=record.owner_user_id))
             except (KeyError, TypeError, VaultbeatCryptoError, ValueError) as error:
                 errors.append(f"{record.envelope_id}: parse_failed ({type(error).__name__}: {error})")
+        # Dedup version rows (GitHub #93) BEFORE computing span, window size or
+        # applying `limit`: otherwise one edited day with 2 version blobs inflates
+        # `window_rows` to 2 while `summary["days"]` has 1, falsely reporting
+        # `cut_within_range: true` even when no `limit` was passed.
+        entries = _dedup_food_entries(entries)
         # The span facts come from EVERY day, before the window narrows the list,
         # so `more_available` can say that older days exist beyond `since`.
         _, _avail, _oldest = _cut_newest_by_with_span(entries, None, key=lambda e: e.date)
@@ -6960,6 +7216,9 @@ class VaultbeatLocalService:
                 return (since is None or day >= since) and (until is None or day <= until)
 
             entries = [entry for entry in entries if in_window(entry)]
+        # GitHub #87: the window's pre-cut size (deduplicated days), so a `limit`
+        # (or `limit_days`) that hid days inside the window is reported accurately.
+        window_rows = len(entries)
         entries, _, _ = _cut_newest_by_with_span(entries, limit, key=lambda e: e.date)
         summary = summarize_food(entries, limit_days=limit_days)
         # Same double cap as strength_summary — see the note there.
@@ -6971,7 +7230,16 @@ class VaultbeatLocalService:
             total_available=_avail,
             oldest_raw=_oldest,
         )
-        _apply_range_coverage(summary, since, until)
+        _apply_range_coverage(
+            summary, since, until, window_rows=window_rows, returned_rows=len(summary["days"])
+        )
+        if compact:
+            # GitHub #157: nine to thirty days of full day objects overflow a
+            # client even when every other tool fits. Keep the day, meals, foods
+            # and totals; drop the long free text (which stays readable through
+            # the default full mode and through a single day's `limit=1`).
+            summary["compact"] = True
+            summary["days"] = [compact_food_day(day) for day in summary["days"]]
         return _attach_errors(summary, errors)
 
     async def log_food_entry(
@@ -6981,6 +7249,7 @@ class VaultbeatLocalService:
         meals: list[dict[str, Any]],
         note: str | None = None,
         merge: bool = False,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Encrypt and upsert one day's food-intake log on the owner's behalf.
 
@@ -7070,10 +7339,46 @@ class VaultbeatLocalService:
                 if isinstance(meal, dict)
             ]
 
+        return await self._upsert_food_day(
+            config=config,
+            requested_day=requested_day,
+            meals=normalized_meals,
+            note=note,
+            existing_entry_id=existing_entry_id,
+            existing_created_at=existing_created_at,
+            existing_day=existing_day,
+            merge_mode=merge,
+            replaced_meals=replaced_meals,
+            compact=compact,
+        )
+
+    @staticmethod
+    def _index_food_days(summary: dict[str, Any]) -> dict[date, dict[str, Any]]:
+        by_day: dict[date, dict[str, Any]] = {}
+        for day in summary.get("days", []):
+            day_date_raw = day.get("date")
+            if not isinstance(day_date_raw, str):
+                continue
+            try:
+                parsed_day = _local_calendar_day(_parse_iso8601(day_date_raw))
+            except ValueError:
+                continue
+            by_day.setdefault(parsed_day, day)
+        return by_day
+
+    @staticmethod
+    def _build_food_day_payload(
+        *,
+        requested_day: date,
+        meals: list[dict[str, Any]],
+        note: str | None,
+        existing_entry_id: str | None,
+        existing_created_at: str | None,
+        existing_day: dict[str, Any] | None,
+    ) -> tuple[str, dict[str, Any]]:
         # Note preservation is NOT merge-only (2026-07-28): omitting the note in
         # replace mode used to erase it too, which is the same silent-loss bug.
         cleaned_note = _resolve_note(note, existing_day.get("note") if existing_day else None)
-
         created_at, updated_at = _entry_stamps(
             existing_created_at, existing_day.get("updated_at") if existing_day else None
         )
@@ -7081,11 +7386,81 @@ class VaultbeatLocalService:
         plaintext_obj = {
             "entryID": entry_id,
             "date": _local_midnight_iso(requested_day),
-            "meals": normalized_meals,
+            "meals": meals,
             "note": cleaned_note,
             "createdAt": created_at,
             "updatedAt": updated_at,
         }
+        return entry_id, plaintext_obj
+
+    @staticmethod
+    def _format_food_write_result(
+        *,
+        entry_id: str,
+        requested_day: date,
+        existing_entry_id: str | None,
+        merge_mode: bool,
+        replaced_meals: list[str],
+        server_response: dict[str, Any],
+        day: dict[str, Any] | None,
+        plaintext_obj: dict[str, Any],
+        compact: bool,
+        read_back: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "entry_id": entry_id,
+            "date": requested_day.isoformat(),
+            "updated_existing_day": existing_entry_id is not None,
+            "merge_mode": merge_mode,
+            # Meals this call deleted (replace mode over a day that had data).
+            # Empty in merge mode and on a fresh day.
+            "replaced_meals": replaced_meals,
+            "server_response": _server_facts(server_response),
+            "day": compact_food_day(day) if (compact and day) else day,
+        }
+        if compact:
+            # GitHub #157: a write receipt must not hand the whole day back after
+            # the caller just sent it. The counts and totals are the receipt.
+            result["receipt"] = _compact_food_write_receipt(plaintext_obj)
+            result["compact"] = True
+        if read_back:
+            if compact:
+                as_written = read_back.get("as_written")
+                if isinstance(as_written, dict):
+                    read_back["as_written"] = _compact_food_write_receipt(as_written)
+            result["read_back"] = read_back
+        return result
+
+    async def _upsert_food_day(
+        self,
+        *,
+        config: LocalServerConfig,
+        requested_day: date,
+        meals: list[dict[str, Any]],
+        note: str | None,
+        existing_entry_id: str | None,
+        existing_created_at: str | None,
+        existing_day: dict[str, Any] | None,
+        merge_mode: bool,
+        replaced_meals: list[str],
+        compact: bool,
+    ) -> dict[str, Any]:
+        """Seal, write and confirm one food day. The one write path every food tool uses.
+
+        `meals` are ALREADY in their final shape. `log_food_entry` normalizes
+        its input first; the local item editor passes the existing day's meals
+        through verbatim (re-normalizing would strip a field a newer iOS added,
+        the same reason `_merge_food_meals` trusts what it read).
+        """
+
+        entry_id, plaintext_obj = self._build_food_day_payload(
+            requested_day=requested_day,
+            meals=meals,
+            note=note,
+            existing_entry_id=existing_entry_id,
+            existing_created_at=existing_created_at,
+            existing_day=existing_day,
+        )
         server_response = await self._write_entry_in_place_or_as_version(
             config,
             plaintext_obj,
@@ -7100,17 +7475,575 @@ class VaultbeatLocalService:
         day = next(
             (d for d in (refreshed or {}).get("days", []) if d.get("entry_id") == entry_id), None
         )
+        return self._format_food_write_result(
+            entry_id=entry_id,
+            requested_day=requested_day,
+            existing_entry_id=existing_entry_id,
+            merge_mode=merge_mode,
+            replaced_meals=replaced_meals,
+            server_response=server_response,
+            day=day,
+            plaintext_obj=plaintext_obj,
+            compact=compact,
+            read_back=read_back,
+        )
+
+    @staticmethod
+    def _prepare_food_batch_entries(
+        entries: list[dict[str, Any]], mode: str
+    ) -> tuple[list[tuple[date, list[dict[str, Any]], str | None]], list[dict[str, Any]]]:
+        from datetime import date as _date_type
+
+        prepared: list[tuple[date, list[dict[str, Any]], str | None]] = []
+        failures: list[dict[str, Any]] = []
+        seen_days: set[date] = set()
+        for index, entry in enumerate(entries):
+            date_value = entry.get("date") if isinstance(entry, dict) else None
+            try:
+                if not isinstance(entry, dict):
+                    raise VaultbeatArgumentRefusedError("each entry must be an object")
+                if not isinstance(date_value, str) or not date_value.strip():
+                    raise VaultbeatArgumentRefusedError('each entry needs `date` as "YYYY-MM-DD"')
+                requested_day = _date_type.fromisoformat(date_value.strip())
+                if requested_day in seen_days:
+                    raise VaultbeatArgumentRefusedError(
+                        f"duplicate date {requested_day.isoformat()} in batch — "
+                        "combine meals for the same day into one entry"
+                    )
+                seen_days.add(requested_day)
+                meals = _normalize_food_meals(entry.get("meals"))
+                note = entry.get("note")
+                if note is not None and not isinstance(note, str):
+                    raise VaultbeatArgumentRefusedError("`note` must be a string or omitted")
+                if mode == "append" and note is not None:
+                    raise VaultbeatArgumentRefusedError(
+                        '`mode="append"` cannot modify or clear the day `note` '
+                        '(it promises never to overwrite existing text); omit `note`, '
+                        'or use `log_food_entry` / `mode="replace"`'
+                    )
+                prepared.append((requested_day, meals, note))
+            except Exception as error:  # noqa: BLE001 — report the day, never abort silently
+                failures.append(
+                    {
+                        "index": index,
+                        "date": date_value,
+                        "ok": False,
+                        "error_class": type(error).__name__,
+                        "error": str(error),
+                    }
+                )
+        return prepared, failures
+
+    async def log_food_batch(
+        self,
+        *,
+        entries: list[dict[str, Any]],
+        mode: str = "append",
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        """Log several days in ONE call, with explicit append / replace semantics.
+
+        GitHub #157: catching up a missed week used to cost eight or nine
+        separate `log_food_entry` calls, each with two fresh cloud syncs. This
+        method syncs ONCE up front, writes each day, and runs ONE trailing
+        fresh read-back to confirm every written day.
+
+        ``mode="append"`` (default) uses the append-merge path (same-name meals
+        gain items; nothing existing is dropped, and `note` is forbidden so the
+        day's existing note cannot be overwritten or cleared). ``mode="replace"``
+        makes each entry the day's ENTIRE log and reports ``replaced_meals``.
+
+        ``compact=True`` is the default so a multi-day batch receipt stays well
+        under the 60 KB MCP tool result cap.
+
+        Every entry (including duplicate dates) is validated BEFORE the first
+        write, so a malformed batch writes zero days. A failure during the
+        writes themselves is reported for that date and the remaining days still
+        run; no day is ever dropped silently.
+        """
+
+        if mode not in ("append", "replace"):
+            return {
+                "ok": False,
+                "error": "invalid_mode",
+                "requested": mode,
+                "allowed": ["append", "replace"],
+            }
+        if not isinstance(entries, list) or not entries:
+            raise VaultbeatArgumentRefusedError("entries must be a non-empty list")
+
+        prepared, failures = self._prepare_food_batch_entries(entries, mode)
+        if failures:
+            # Nothing was written: the whole batch is refused so a caller can fix
+            # every bad day before a retry cannot double-write the good ones.
+            return {
+                "ok": False,
+                "error": "invalid_batch_entry",
+                "mode": mode,
+                "requested_days": len(entries),
+                "written_days": 0,
+                "failed_days": len(failures),
+                "results": [],
+                "failures": failures,
+            }
+
+        # Demo mode has no account to write to — see `_demo_write_refusal`.
+        if self._demo:
+            return _demo_write_refusal("log_food_batch")
+
+        config = self._require_agent_write_config()
+        existing_by_day = self._index_food_days(await self.food_summary(fresh=True))
+        merge = mode == "append"
+
+        written: list[tuple[date, str, str | None, list[str], dict[str, Any], dict[str, Any]]] = []
+        for requested_day, normalized_meals, note in prepared:
+            existing_day = existing_by_day.get(requested_day)
+            existing_entry_id = existing_day.get("entry_id") if existing_day else None
+            existing_created_at = existing_day.get("created_at") if existing_day else None
+
+            replaced_meals: list[str] = []
+            final_meals = normalized_meals
+            if merge and existing_day is not None:
+                existing_meals = existing_day.get("meals")
+                final_meals = _merge_food_meals(
+                    existing_meals if isinstance(existing_meals, list) else [], normalized_meals
+                )
+            elif existing_day is not None:
+                replaced_meals = [
+                    str(meal.get("name") or "(unnamed)")
+                    for meal in (existing_day.get("meals") or [])
+                    if isinstance(meal, dict)
+                ]
+
+            try:
+                entry_id, plaintext_obj = self._build_food_day_payload(
+                    requested_day=requested_day,
+                    meals=final_meals,
+                    note=note,
+                    existing_entry_id=existing_entry_id,
+                    existing_created_at=existing_created_at,
+                    existing_day=existing_day,
+                )
+                server_response = await self._write_entry_in_place_or_as_version(
+                    config,
+                    plaintext_obj,
+                    metric_type=METRIC_FOOD,
+                    write=self._client(config).write_food_blob,
+                    entry_id=entry_id,
+                )
+                written.append(
+                    (
+                        requested_day,
+                        entry_id,
+                        existing_entry_id,
+                        replaced_meals,
+                        server_response,
+                        plaintext_obj,
+                    )
+                )
+            except Exception as error:  # noqa: BLE001 — one bad day must not drop the rest
+                failures.append(
+                    {
+                        "date": requested_day.isoformat(),
+                        "ok": False,
+                        "error_class": type(error).__name__,
+                        "error": str(error),
+                    }
+                )
+
+        refreshed_by_id: dict[str, dict[str, Any]] = {}
+        batch_read_back: dict[str, Any] | None = None
+        if written:
+            refreshed, batch_read_back = await self._confirm_write(
+                self.food_summary(fresh=True),
+                read_with="get_food_log",
+                as_written={"days": [_compact_food_write_receipt(item[5]) for item in written]},
+            )
+            for day in (refreshed or {}).get("days", []):
+                eid = day.get("entry_id")
+                if isinstance(eid, str):
+                    refreshed_by_id[eid] = day
+
+        results = [
+            {
+                "ok": True,
+                **self._format_food_write_result(
+                    entry_id=entry_id,
+                    requested_day=requested_day,
+                    existing_entry_id=existing_entry_id,
+                    merge_mode=merge,
+                    replaced_meals=replaced_meals,
+                    server_response=server_response,
+                    day=refreshed_by_id.get(entry_id),
+                    plaintext_obj=plaintext_obj,
+                    compact=compact,
+                    read_back=None,
+                ),
+            }
+            for requested_day, entry_id, existing_entry_id, replaced_meals, server_response, plaintext_obj in written
+        ]
+
+        out: dict[str, Any] = {
+            "ok": not failures,
+            "mode": mode,
+            "requested_days": len(entries),
+            "written_days": len(results),
+            "failed_days": len(failures),
+            "results": results,
+            "failures": failures,
+        }
+        if compact:
+            out["compact"] = True
+        if batch_read_back:
+            out["read_back"] = batch_read_back
+        return out
+
+    async def _food_day_for_update(self, requested_day: Any, tool_name: str) -> dict[str, Any]:
+        """The existing day the local editor must preserve, or a refusal.
+
+        One day per edit, and it is re-read fresh: the editor writes the day
+        back WHOLE, so building it from a stale cache would resurrect meals a
+        phone edit had already removed.
+        """
+
+        summary = await self.food_summary(fresh=True)
+        for day in summary.get("days", []):
+            day_date_raw = day.get("date")
+            if not isinstance(day_date_raw, str):
+                continue
+            try:
+                parsed_day = _local_calendar_day(_parse_iso8601(day_date_raw))
+            except ValueError:
+                continue
+            if parsed_day == requested_day:
+                return cast(dict[str, Any], day)
+        raise VaultbeatArgumentRefusedError(
+            f"no food log for {requested_day.isoformat()} — `{tool_name}` can only edit "
+            "an existing day; read `get_food_log` first, or log the day with "
+            "`log_food_entry` / `log_food_append`"
+        )
+
+    @staticmethod
+    def _food_meal_index(meals: list[dict[str, Any]], meal: str | int) -> int:
+        if isinstance(meal, bool):
+            raise VaultbeatArgumentRefusedError("`meal` must be a name or a 0-based index")
+        if isinstance(meal, int):
+            if meal < 0 or meal >= len(meals):
+                raise VaultbeatArgumentRefusedError(
+                    f"meal index {meal} is out of range — this day has {len(meals)} meals"
+                )
+            return meal
+        if not isinstance(meal, str) or not meal.strip():
+            raise VaultbeatArgumentRefusedError("`meal` must be a name or a 0-based index")
+        wanted = meal.strip().casefold()
+        matches = [
+            index
+            for index, value in enumerate(meals)
+            if str(value.get("name") or "").strip().casefold() == wanted
+        ]
+        if not matches:
+            raise VaultbeatArgumentRefusedError(
+                f"no meal named {meal!r} on this day — pass the 0-based `meal` index instead"
+            )
+        if len(matches) > 1:
+            raise VaultbeatArgumentRefusedError(
+                f"meal name {meal!r} matches {len(matches)} meals (indexes {matches}); "
+                "pass the 0-based `meal` index so the edit is unambiguous"
+            )
+        return matches[0]
+
+    @staticmethod
+    def _food_item_index(items: list[dict[str, Any]], item: str | int) -> int:
+        if isinstance(item, bool):
+            raise VaultbeatArgumentRefusedError("`item` must be a food name or a 0-based index")
+        if isinstance(item, int):
+            if item < 0 or item >= len(items):
+                raise VaultbeatArgumentRefusedError(
+                    f"item index {item} is out of range — this meal has {len(items)} items"
+                )
+            return item
+        if not isinstance(item, str) or not item.strip():
+            raise VaultbeatArgumentRefusedError("`item` must be a food name or a 0-based index")
+        wanted = item.strip().casefold()
+        matches = [
+            index
+            for index, value in enumerate(items)
+            if str(value.get("food") or "").strip().casefold() == wanted
+        ]
+        if not matches:
+            raise VaultbeatArgumentRefusedError(
+                f"no item named {item!r} in this meal — pass the 0-based `item` index instead"
+            )
+        if len(matches) > 1:
+            raise VaultbeatArgumentRefusedError(
+                f"food name {item!r} matches {len(matches)} items (indexes {matches}); "
+                "pass the 0-based `item` index so the edit is unambiguous"
+            )
+        return matches[0]
+
+    @staticmethod
+    def _validate_food_item_edits(
+        *,
+        food: str | None,
+        portion: str | None,
+        note: str | None,
+        kcal: float | None,
+        proteinGrams: float | None,
+        fatGrams: float | None,
+        carbGrams: float | None,
+        clear_fields: list[str] | None,
+    ) -> list[str]:
+        if food is not None and (not isinstance(food, str) or not food.strip()):
+            raise VaultbeatArgumentRefusedError("`food` cannot be empty")
+        for text_field, text_value in (("portion", portion), ("note", note)):
+            if text_value is not None and not isinstance(text_value, str):
+                raise VaultbeatArgumentRefusedError(f"`{text_field}` must be a string")
+        provided: set[str] = set()
+        if food is not None:
+            provided.add("food")
+        if portion is not None:
+            provided.add("portion")
+        if note is not None:
+            provided.add("note")
+        for number_field, number_value in (
+            ("kcal", kcal),
+            ("proteinGrams", proteinGrams),
+            ("fatGrams", fatGrams),
+            ("carbGrams", carbGrams),
+        ):
+            if number_value is None:
+                continue
+            if not isinstance(number_value, (int, float)) or isinstance(number_value, bool):
+                raise VaultbeatArgumentRefusedError(f"`{number_field}` must be a number")
+            if not math.isfinite(float(number_value)):
+                raise VaultbeatArgumentRefusedError(f"`{number_field}` must be finite")
+            if number_value < 0:
+                raise VaultbeatArgumentRefusedError(f"`{number_field}` cannot be negative")
+            provided.add(number_field)
+
+        if clear_fields is not None and not isinstance(clear_fields, list):
+            raise VaultbeatArgumentRefusedError("`clear_fields` must be a list of field names")
+        clear = list(dict.fromkeys(clear_fields or []))
+        unknown_clear = [
+            clear_name
+            for clear_name in clear
+            if clear_name not in ("portion", "note", *_FOOD_NUTRIENT_FIELDS)
+        ]
+        if unknown_clear:
+            raise VaultbeatArgumentRefusedError(
+                f"`clear_fields` cannot clear {unknown_clear}; allowed: portion, note, "
+                + ", ".join(_FOOD_NUTRIENT_FIELDS)
+            )
+        conflict = [name for name in clear if name in provided]
+        if conflict:
+            raise VaultbeatArgumentRefusedError(
+                f"cannot both set and clear {conflict} in one call"
+            )
+        if not provided and not clear:
+            raise VaultbeatArgumentRefusedError(
+                "pass at least one field to update (`food`, `portion`, `note`, `kcal`, "
+                "`proteinGrams`, `fatGrams`, `carbGrams`, or `clear_fields`)"
+            )
+        return clear
+
+    async def update_food_item(
+        self,
+        *,
+        date: str,
+        meal: str | int,
+        item: str | int,
+        food: str | None = None,
+        portion: str | None = None,
+        note: str | None = None,
+        kcal: float | None = None,
+        proteinGrams: float | None = None,
+        fatGrams: float | None = None,
+        carbGrams: float | None = None,
+        clear_fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Change ONE item inside one meal, preserving every other item and meal.
+
+        GitHub #157: correcting "含糖柠檬水" to "无糖柠檬水" used to require
+        reading the whole day, editing it and rewriting it with the
+        replace-the-day tool — one typo away from deleting the other meals.
+
+        `meal` is a meal NAME (case-insensitive) or a 0-based index; `item` is a
+        food NAME inside that meal or a 0-based index. A name that matches more
+        than one row is refused with the indexes, because guessing which one was
+        meant is how a single edit changes a different meal.
+
+        Only the fields you pass change. `portion=""` / `note=""` clear those
+        fields; nutrition fields left as None are untouched, and `clear_fields`
+        removes a numeric field on purpose. `food` may not be cleared.
+        """
+
+        from datetime import date as _date_type
+
+        requested_day = _date_type.fromisoformat(date)
+        clear = self._validate_food_item_edits(
+            food=food,
+            portion=portion,
+            note=note,
+            kcal=kcal,
+            proteinGrams=proteinGrams,
+            fatGrams=fatGrams,
+            carbGrams=carbGrams,
+            clear_fields=clear_fields,
+        )
+
+        if self._demo:
+            return _demo_write_refusal("update_food_item")
+        config = self._require_agent_write_config()
+
+        existing_day = await self._food_day_for_update(requested_day, "update_food_item")
+        meals = [
+            dict(
+                m,
+                items=[dict(it) for it in (m.get("items") or []) if isinstance(it, dict)],
+            )
+            for m in (existing_day.get("meals") or [])
+            if isinstance(m, dict)
+        ]
+        meal_index = self._food_meal_index(meals, meal)
+        items = meals[meal_index]["items"]
+        item_index = self._food_item_index(items, item)
+        target = items[item_index]
+        food_before = target.get("food")
+        changed: list[str] = []
+
+        if food is not None and target.get("food") != food.strip():
+            target["food"] = food.strip()
+            changed.append("food")
+        for text_field, text_value in (("portion", portion), ("note", note)):
+            if text_value is None:
+                continue
+            cleaned = text_value.strip()
+            if cleaned:
+                if target.get(text_field) != cleaned:
+                    target[text_field] = cleaned
+                    changed.append(text_field)
+            elif text_field in target:
+                target.pop(text_field, None)
+                changed.append(text_field)
+        for number_field, number_value in (
+            ("kcal", kcal),
+            ("proteinGrams", proteinGrams),
+            ("fatGrams", fatGrams),
+            ("carbGrams", carbGrams),
+        ):
+            if number_value is not None:
+                new_val = float(number_value)
+                old_val = target.get(number_field)
+                if isinstance(old_val, bool) or old_val != new_val:
+                    target[number_field] = new_val
+                    changed.append(number_field)
+        for clear_name in clear:
+            if clear_name in target:
+                target.pop(clear_name, None)
+                changed.append(clear_name)
+
+        if not changed:
+            return {
+                "entry_id": existing_day.get("entry_id"),
+                "date": requested_day.isoformat(),
+                "updated_existing_day": True,
+                "merge_mode": False,
+                "replaced_meals": [],
+                "skipped_write": True,
+                "compact": True,
+                "day": compact_food_day(existing_day),
+                "action": "update",
+                "meal": {"index": meal_index, "name": meals[meal_index].get("name")},
+                "item": {"index": item_index, "food_before": food_before, "changed_fields": []},
+            }
+
+        result = await self._upsert_food_day(
+            config=config,
+            requested_day=requested_day,
+            meals=meals,
+            note=None,  # the day note is not this tool's business
+            existing_entry_id=existing_day.get("entry_id"),
+            existing_created_at=existing_day.get("created_at"),
+            existing_day=existing_day,
+            merge_mode=False,
+            replaced_meals=[],
+            compact=True,
+        )
         return {
-            "entry_id": entry_id,
-            "date": requested_day.isoformat(),
-            "updated_existing_day": existing_entry_id is not None,
-            "merge_mode": merge,
-            # Meals this call deleted (replace mode over a day that had data).
-            # Empty in merge mode and on a fresh day.
-            "replaced_meals": replaced_meals,
-            "server_response": _server_facts(server_response),
-            "day": day,
-            **({"read_back": read_back} if read_back else {}),
+            **result,
+            "action": "update",
+            "meal": {"index": meal_index, "name": meals[meal_index].get("name")},
+            "item": {"index": item_index, "food_before": food_before, "changed_fields": changed},
+        }
+
+    async def delete_food_item(
+        self,
+        *,
+        date: str,
+        meal: str | int,
+        item: str | int,
+    ) -> dict[str, Any]:
+        """Remove ONE item from one meal, preserving everything else on the day.
+
+        An item that leaves its meal empty removes that (now empty) meal; if
+        that would leave the day with no food at all the call is refused, since
+        `get_food_log` and the iOS payload require at least one meal — the safe
+        alternative is editing the item, not deleting the log's last row.
+        """
+
+        from datetime import date as _date_type
+
+        requested_day = _date_type.fromisoformat(date)
+        if self._demo:
+            return _demo_write_refusal("delete_food_item")
+        config = self._require_agent_write_config()
+
+        existing_day = await self._food_day_for_update(requested_day, "delete_food_item")
+        meals = [
+            dict(
+                m,
+                items=[dict(it) for it in (m.get("items") or []) if isinstance(it, dict)],
+            )
+            for m in (existing_day.get("meals") or [])
+            if isinstance(m, dict)
+        ]
+        meal_index = self._food_meal_index(meals, meal)
+        items = meals[meal_index]["items"]
+        item_index = self._food_item_index(items, item)
+        removed = items[item_index]
+        meal_name = meals[meal_index].get("name")
+        items.pop(item_index)
+
+        meal_removed = False
+        if not items:
+            meals.pop(meal_index)
+            meal_removed = True
+        else:
+            meals[meal_index]["items"] = items
+        if not meals:
+            raise VaultbeatArgumentRefusedError(
+                "deleting this item would leave the day with no food at all; "
+                "update the item instead, or log a replacement day"
+            )
+
+        result = await self._upsert_food_day(
+            config=config,
+            requested_day=requested_day,
+            meals=meals,
+            note=None,
+            existing_entry_id=existing_day.get("entry_id"),
+            existing_created_at=existing_day.get("created_at"),
+            existing_day=existing_day,
+            merge_mode=False,
+            replaced_meals=[],
+            compact=True,
+        )
+        return {
+            **result,
+            "action": "delete",
+            "meal": {"index": meal_index, "name": meal_name},
+            "item": {"index": item_index, "food": removed.get("food")},
+            "meal_removed": meal_removed,
         }
 
     async def log_weight_entry(
@@ -7218,7 +8151,7 @@ class VaultbeatLocalService:
 
         plaintext_obj = {
             "dayID": day_id,
-            "dayStartDate": day_start_local.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "dayStartDate": day_start_local.astimezone(UTC).isoformat().replace("+00:00", "Z"),
             "weightKg": float(weight_kg),
             # ── Two fields iOS's merge needs, both added 2026-08-07 ──────────
             #
@@ -7237,7 +8170,7 @@ class VaultbeatLocalService:
             # on their phone, so the merge looked for that day's samples under
             # the wrong key and wrote past every conflict guard. A date string
             # has no timezone to disagree about.
-            "declaredAt": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "declaredAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "localDate": requested_day.isoformat(),
             **preserved,
         }
@@ -7723,7 +8656,7 @@ class VaultbeatLocalService:
         bind checks so a malformed call reports its real error everywhere.
         """
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         fields = _validate_symptom_fields(
             symptom_type=symptom_type,
             severity=severity,
@@ -7802,7 +8735,7 @@ class VaultbeatLocalService:
             default_onset=None,
         )
 
-        stamp = _symptom_wire_instant(datetime.now(timezone.utc))
+        stamp = _symptom_wire_instant(datetime.now(UTC))
         payload = _symptom_entry_payload(
             existing.entry_id, fields, created_at=existing.created_at or stamp, updated_at=stamp
         )
@@ -7855,7 +8788,7 @@ class VaultbeatLocalService:
         tombstone = {
             "entryID": existing.entry_id,
             "deleted": True,
-            "updatedAt": _symptom_wire_instant(datetime.now(timezone.utc)),
+            "updatedAt": _symptom_wire_instant(datetime.now(UTC)),
         }
         server_response = await self._seal_and_write_symptom(config, tombstone, new_version=True)
         return {
@@ -7897,7 +8830,7 @@ class VaultbeatLocalService:
         and bind checks so a malformed call reports its real error everywhere.
         """
 
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         fields = _validate_state_of_mind_fields(
             valence=valence,
             labels=labels,
@@ -7985,7 +8918,7 @@ class VaultbeatLocalService:
         tombstone = {
             "entryID": wanted,
             "deleted": True,
-            "updatedAt": _symptom_wire_instant(datetime.now(timezone.utc)),
+            "updatedAt": _symptom_wire_instant(datetime.now(UTC)),
         }
         client = self._client(config)
         server_response = await self._seal_and_write_entry(
@@ -8038,19 +8971,19 @@ class VaultbeatLocalService:
         # nothing. Small, and still a claim about where a secret lives.
         if self._demo:
             return (
-                "nowhere — demo mode holds no private key and decrypts nothing. "
+                "nowhere - demo mode holds no private key and decrypts nothing. "
                 "The synthetic records are generated in memory on this machine."
             )
         if os.getenv(PRIVATE_KEY_ENV, "").strip():
             return (
-                f"injected via {PRIVATE_KEY_ENV} — supplied by whatever started this "
+                f"injected via {PRIVATE_KEY_ENV} - supplied by whatever started this "
                 "process; Vaultbeat never writes it to disk."
             )
         path = identity_file_path(self.store.path)
         if path.is_file():
             return (
                 f"PLAINTEXT FILE at {path} (mode 0600). No system keyring was available "
-                "when this key was created — normal on a headless server. Anyone who can "
+                "when this key was created - normal on a headless server. Anyone who can "
                 "read that file can decrypt this account's health data, so treat the "
                 "machine's own security as the boundary: full-disk encryption is the "
                 "meaningful protection here. To keep the key off disk entirely, set "
@@ -8063,11 +8996,11 @@ class VaultbeatLocalService:
 
         The half most likely to be broken is the half this process cannot
         inspect. This server runs as a SUBPROCESS of the MCP client (Claude
-        Code, Claude Desktop, Hermes, …): the client owns the command line,
+        Code, Claude Desktop, Hermes, ...): the client owns the command line,
         decides which environment variables survive into it, and holds a config
         file this process never sees. So every check can pass while the client
         is launching a different install, pointing at a different config, or
-        dropping a variable it does not recognise — and a reader who takes a
+        dropping a variable it does not recognise - and a reader who takes a
         green report as "the whole setup is fine" then looks for the fault
         everywhere except where it is. Recorded cost (2026-08-12): an agent
         spent half an hour guessing environment variables and ended up reading
@@ -8075,15 +9008,15 @@ class VaultbeatLocalService:
         everything healthy.
 
         `env_overrides_received` is what turns a disclaimer into something
-        actionable — it answers "did the client actually forward this?" without
+        actionable - it answers "did the client actually forward this?" without
         anyone reading anyone's source. Names and presence ONLY, never values:
         one of these is a bearer token.
         """
         import os
 
-        from vaultbeat_mcp_local.cache import TTL_ENV, _LEGACY_TTL_ENV
+        from vaultbeat_mcp_local.cache import _LEGACY_TTL_ENV, TTL_ENV
         from vaultbeat_mcp_local.demo import DEMO_ENV
-        from vaultbeat_mcp_local.store import CONFIG_ENV, _LEGACY_CONFIG_ENV
+        from vaultbeat_mcp_local.store import _LEGACY_CONFIG_ENV, CONFIG_ENV
 
         # HAND-MAINTAINED. A new Vaultbeat env var is invisible here until someone
         # adds it — there is no discovery mechanism, and the whole value of this
@@ -8117,7 +9050,7 @@ class VaultbeatLocalService:
                 "environment variables the client chose to forward, and cannot tell whether "
                 "the client launched it with the arguments you think. Every check here can "
                 "pass while the client is starting a different install or pointing at a "
-                "different config — if the tools are missing, or the data looks like "
+                "different config - if the tools are missing, or the data looks like "
                 "someone else's, look there next rather than at this report."
             ),
             "env_overrides_received": {
@@ -8245,13 +9178,13 @@ class VaultbeatLocalService:
             )
             if not spec.cumulative:
                 return points, consumed, raw, None
-            today = _local_calendar_day(datetime.now(timezone.utc)).isoformat()
+            today = _local_calendar_day(datetime.now(UTC)).isoformat()
             dropped = today if today in points else None
             return {d: v for d, v in points.items() if d != today}, consumed, raw, dropped
         if not spec.cumulative:
             points, consumed, raw = await self._series_points(spec, days=days, owner=owner, fresh=fresh)
             return points, consumed, raw, None
-        today = _local_calendar_day(datetime.now(timezone.utc)).isoformat()
+        today = _local_calendar_day(datetime.now(UTC)).isoformat()
         points, consumed, raw = await self._series_points(spec, days=days + 1, owner=owner, fresh=fresh)
         dropped = today if today in points else None
         complete = {d: v for d, v in points.items() if d != today}
@@ -8302,8 +9235,8 @@ class VaultbeatLocalService:
             async with gate:
                 try:
                     await getattr(self, method)(limit=None, owner=owner, fresh=False)
-                except Exception:  # noqa: BLE001 — reported per series by the caller
-                    pass
+                except Exception as exc:  # noqa: BLE001 — reported per series by the caller
+                    _LOG.debug("prefetch of %s failed; the per-series read will report it: %r", method, exc)
 
         await asyncio.gather(*(warm(method) for method in methods))
 
@@ -8679,7 +9612,7 @@ class VaultbeatLocalService:
 
         await self._prefetch_series_kinds(names, owner=owner, fresh=fresh)
 
-        today = _local_calendar_day(datetime.now(timezone.utc)).isoformat()
+        today = _local_calendar_day(datetime.now(UTC)).isoformat()
         refreshed: set[str] = set()
         metrics: list[dict[str, Any]] = []
         unknown = False
@@ -8865,7 +9798,7 @@ class VaultbeatLocalService:
             add(
                 "demo_mode",
                 True,
-                f"{DEMO_ENV} is set — every number this server returns is synthetic, "
+                f"{DEMO_ENV} is set - every number this server returns is synthetic, "
                 f"generated locally, anchored at {DEMO_ANCHOR_DAY}. No account, no "
                 f"network, no decryption.",
             )
@@ -8890,7 +9823,7 @@ class VaultbeatLocalService:
                 # exact rows a reader expects to find and will otherwise hunt for.
                 "not_checked": {
                     "config": "demo mode reads no config file",
-                    "identity_key": "demo mode needs no private key — nothing is decrypted",
+                    "identity_key": "demo mode needs no private key - nothing is decrypted",
                     "cloud_reachable": "no request was made; demo mode is fully offline",
                     "bound": "demo mode is deliberately unbound",
                     "data_roundtrip": (
@@ -8929,7 +9862,7 @@ class VaultbeatLocalService:
             add(
                 "config", False, f"{type(error).__name__}: {error}",
                 hint="The config file exists but its key material could not be "
-                "resolved. Do NOT delete it — the private key is stored outside "
+                "resolved. Do NOT delete it - the private key is stored outside "
                 "it, so deleting mints a new identity and orphans everything "
                 "already encrypted. The detail above lists all three key "
                 "locations and what was found in each.",
@@ -8964,7 +9897,7 @@ class VaultbeatLocalService:
             "bound", config.is_bound,
             f"server_id={config.server_id}" if config.is_bound else "not bound to an iOS app",
             hint="Run `vaultbeat-apple-health bind`, then scan the QR with Vaultbeat on iOS "
-            f"({CONNECT_SERVER}). Codes expire after 10 minutes — "
+            f"({CONNECT_SERVER}). Codes expire after 10 minutes - "
             "if the phone scanned but this side stayed pending, re-run bind for a fresh code.",
         )
         # Informational only: legacy bindings predate the owner-identity
@@ -8980,7 +9913,7 @@ class VaultbeatLocalService:
             "owner_identity", True,
             "owner identity received"
             if config.owner_user_id and config.owner_public_key_base64
-            else "owner identity missing (legacy binding — decryption is unaffected; "
+            else "owner identity missing (legacy binding - decryption is unaffected; "
             "if a partner shares data with this account, reads cannot tell the two "
             "of you apart: row reads return both people and daily aggregates refuse. "
             "Re-pairing this machine from the Vaultbeat app fixes it)",
@@ -9257,7 +10190,7 @@ class VaultbeatLocalService:
     # install a build that knows to report it — useless for the people already
     # affected, and it would mean changing the payload shape, which is the one
     # thing the wire contract most wants left alone.
-    KIND_MIN_APP_RELEASE: dict[str, str] = {
+    KIND_MIN_APP_RELEASE: ClassVar[dict[str, str]] = {
         "strength": "2026-07-19",
         "food": "2026-07-20",
         "vo2max": "2026-07-20",
@@ -9422,8 +10355,8 @@ class VaultbeatLocalService:
         Deliberately does NOT claim to know the app's version: an empty kind
         means either "the app is older than this feature" or "the user has never
         recorded it / not granted that HealthKit permission". Both are reported
-        the same way, because the actionable advice is identical — update the app
-        and check the permission — and pretending to distinguish them would be
+        the same way, because the actionable advice is identical - update the app
+        and check the permission - and pretending to distinguish them would be
         guessing.
 
         `counts` are the doctor's per-kind digests when it already has them;
@@ -9509,12 +10442,12 @@ class VaultbeatLocalService:
             "note": (
                 "Empty kinds listed under possibly_needs_newer_app have four possible "
                 "causes, in the order worth checking: (1) this MCP server was bound "
-                "recently and your history has not finished sealing for it — each "
+                "recently and your history has not finished sealing for it - each "
                 "server gets its own encrypted copy, so a new one starts empty and "
                 f"fills in; open the app and tap {RESYNC}, then re-run this check "
                 "in a few minutes. "
                 "(2) the app is older than the stated date for that kind. (3) Apple "
-                "Health access for the kind was never granted — a read denial is "
+                "Health access for the kind was never granted - a read denial is "
                 "invisible to the app, so it looks identical to having no data; "
                 f"recover via {HEALTH_ACCESS}. (4) it "
                 "genuinely has not been recorded yet."
@@ -9529,7 +10462,7 @@ class VaultbeatLocalService:
                 "server was bound recently and your history has not finished sealing "
                 f"for it; open the app and tap {RESYNC}, then re-run this check in a "
                 "few minutes. (2) Apple Health access for the kind was never granted "
-                f"— recover via {HEALTH_ACCESS}. (3) it genuinely has not been "
+                f"- recover via {HEALTH_ACCESS}. (3) it genuinely has not been "
                 "recorded yet."
             )
             if absent
@@ -9711,7 +10644,7 @@ class VaultbeatLocalService:
         if isinstance(blob, list):
             blob = blob[0] if blob else None
         if not isinstance(blob, dict):
-            raise ValueError("missing encrypted_sleep_blobs payload")
+            raise TypeError("missing encrypted_sleep_blobs payload")
 
         plaintext = decrypt_blob_payload(
             ciphertext_base64=str(blob["ciphertext"]),

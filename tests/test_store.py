@@ -8,15 +8,14 @@ import pytest
 
 from vaultbeat_mcp_local.crypto import generate_x25519_keypair, public_key_from_private
 from vaultbeat_mcp_local.store import (
+    _KEYCHAIN_SERVICE,
     DEFAULT_API_BASE_URL,
     ConfigError,
     ConfigStore,
     LocalServerConfig,
-    _KEYCHAIN_SERVICE,
     _keychain_username,
     write_secret_file,
 )
-
 
 # ---------------------------------------------------------------------------
 # write_secret_file helpers — no Keychain involvement

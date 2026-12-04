@@ -27,8 +27,6 @@ from typing import Any
 
 import pytest
 
-from vaultbeat_mcp_local.client import VaultbeatCloudError
-
 # `from test_service import`, NOT `from tests.test_service import`.
 #
 # tests/ has no __init__.py, so it is not a package; pytest makes sibling
@@ -43,6 +41,8 @@ from test_service import (  # type: ignore[import-not-found]
     _bound_service,
     _make_envelope,
 )
+
+from vaultbeat_mcp_local.client import VaultbeatCloudError
 
 
 class CatalogCloudClient(FakeCloudClient):
@@ -303,7 +303,7 @@ def test_local_digest_matches_the_servers_arithmetic(tmp_path: Path) -> None:
     never wrong, and invisible without this assertion."""
     from vaultbeat_mcp_local.service import VaultbeatLocalService
 
-    service, cloud, public_key = _catalog_service(tmp_path)
+    _service, cloud, public_key = _catalog_service(tmp_path)
     _seed(cloud, public_key, ["2026-07-20", "2026-07-21", "2026-07-22"])
 
     server_digest, _ = asyncio.run(cloud.sync_digest("t", metric_type="sleep"))
