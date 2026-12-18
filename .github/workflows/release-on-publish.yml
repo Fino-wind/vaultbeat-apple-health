@@ -1,5 +1,6 @@
-# Tag + GitHub Release for whatever version PyPI serves, so the public repo's
-# "Latest" can no longer fall behind PyPI (it once sat 21 versions behind).
+# Tag + GitHub Release + Official MCP Registry publish for whatever version
+# PyPI actually serves, so the public repo's "Latest" and the MCP Registry can
+# no longer fall behind PyPI.
 #
 # Source of truth: the Vaultbeat monorepo's mcp-local-server/.github/ — this
 # file reaches the public repo through the normal export. Edit it THERE.
@@ -14,10 +15,6 @@ on:
     - cron: "17 1 * * *" # daily: catches a push that landed before `uv publish`
   workflow_dispatch:
 
-permissions:
-  contents: write
-  id-token: write
-
 concurrency:
   group: release-on-publish
   cancel-in-progress: false
@@ -26,6 +23,8 @@ jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,33 +38,134 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 .github/scripts/release_on_publish.py
-      - name: Publish to Official MCP Registry via GitHub OIDC
+
+  publish-registry:
+    needs: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MCP_PUBLISHER_VERSION: "v1.8.37"
+      MCP_PUBLISHER_SHA256: "b02fb3df0a3ae35a1ebcf66cf64f367890360ac7a143c8a2a597f541586be4e4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check whether Official MCP Registry publish is needed
+        id: check
+        run: |
+          set -euo pipefail
+          if [ ! -f server.json ]; then
+            echo "SKIP: server.json missing"
+            echo "need_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, sys, time, tomllib, urllib.error, urllib.parse, urllib.request
+
+          with open("pyproject.toml", "rb") as fh:
+              proj = tomllib.load(fh)["project"]
+          pkg_name = str(proj["name"])
+          version = str(proj["version"])
+
+          with open("server.json", "r", encoding="utf-8") as fh:
+              srv = json.load(fh)
+          server_name = str(srv.get("name") or "")
+          pkgs = [p for p in srv.get("packages", []) if isinstance(p, dict)]
+          server_versions = {str(srv.get("version"))} | {str(p.get("version")) for p in pkgs}
+
+          print(f"pkg_name={pkg_name}")
+          print(f"version={version}")
+          print(f"server_name={server_name}")
+
+          if not server_name or server_versions != {version}:
+              print(f"SKIP: server.json ({sorted(server_versions)}) != pyproject.toml ({version})", file=sys.stderr)
+              print("need_publish=false")
+              sys.exit(0)
+
+          # Confirm PyPI serves this exact version before touching the Registry.
+          try:
+              with urllib.request.urlopen(f"https://pypi.org/pypi/{pkg_name}/{version}/json", timeout=20) as r:
+                  if r.status != 200:
+                      print("need_publish=false")
+                      sys.exit(0)
+          except urllib.error.HTTPError as exc:
+              if exc.code == 404:
+                  print(f"SKIP: {pkg_name} {version} is not on PyPI yet", file=sys.stderr)
+                  print("need_publish=false")
+                  sys.exit(0)
+              raise
+
+          # Query version=latest with exact server.name match to avoid 30-row truncation.
+          q = urllib.parse.urlencode({
+              "search": server_name,
+              "version": "latest",
+              "_": str(int(time.time())),
+          })
+          with urllib.request.urlopen(f"https://registry.modelcontextprotocol.io/v0.1/servers?{q}", timeout=20) as r:
+              data = json.loads(r.read().decode("utf-8"))
+          already = any(
+              (entry.get("server") or entry).get("name") == server_name
+              and (entry.get("server") or entry).get("version") == version
+              for entry in data.get("servers", [])
+              if isinstance(entry, dict)
+          )
+          print(f"already={str(already).lower()}")
+          if already:
+              print(f"OK: Official MCP Registry already serves {server_name} {version}", file=sys.stderr)
+              print("need_publish=false")
+          else:
+              print(f"NEED: Official MCP Registry does not yet serve {server_name} {version}", file=sys.stderr)
+              print("need_publish=true")
+          PY
+      - name: Publish to Official MCP Registry via pinned mcp-publisher + GitHub OIDC
+        if: steps.check.outputs.need_publish == 'true' || github.event_name == 'workflow_dispatch'
+        env:
+          NEED_PUBLISH: ${{ steps.check.outputs.need_publish }}
+          SERVER_NAME: ${{ steps.check.outputs.server_name }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          WORKDIR=$(mktemp -d)
+          trap 'rm -rf "$WORKDIR"' EXIT
+          curl -fsSL \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz" \
+            -o "${WORKDIR}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${MCP_PUBLISHER_SHA256}  ${WORKDIR}/mcp-publisher_linux_amd64.tar.gz" | sha256sum -c -
+          tar -xzf "${WORKDIR}/mcp-publisher_linux_amd64.tar.gz" -C "$WORKDIR"
+          chmod +x "${WORKDIR}/mcp-publisher"
+          "${WORKDIR}/mcp-publisher" validate
+          "${WORKDIR}/mcp-publisher" login github-oidc
+          if [ "${NEED_PUBLISH}" = "true" ]; then
+            "${WORKDIR}/mcp-publisher" publish
+            echo "DONE: published ${SERVER_NAME} ${VERSION} to Official MCP Registry via GitHub OIDC"
+          else
+            echo "OK: workflow_dispatch OIDC login & validate verified (Registry already serves ${VERSION})"
+          fi
+      - name: Alert Bark on MCP Registry publish failure
+        if: failure()
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           BARK_URL: ${{ secrets.BARK_URL }}
+          PKG_NAME: ${{ steps.check.outputs.pkg_name }}
+          VERSION: ${{ steps.check.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          set -euo pipefail
-          PKG_NAME=$(python3 -c 'import re; print(re.search(r"^name\s*=\s*\"([^\"]+)\"", open("pyproject.toml").read(), re.M).group(1))')
-          VERSION=$(python3 -c 'import re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", open("pyproject.toml").read(), re.M).group(1))')
-          SERVER_VERS=$(python3 -c 'import json; d=json.load(open("server.json")); vs={str(d.get("version"))}|{str(p.get("version")) for p in d.get("packages",[])}; print(",".join(sorted(vs)))')
-          if [ "$SERVER_VERS" != "$VERSION" ]; then
-            echo "SKIP: server.json ($SERVER_VERS) != pyproject.toml ($VERSION)"
+          if [ -z "${BARK_URL:-}" ] || [ -z "${BARK_KEY:-}" ]; then
+            echo "(Bark not sent: missing BARK_URL or BARK_KEY secret)"
             exit 0
           fi
-          if ! curl -fsS "https://pypi.org/pypi/${PKG_NAME}/${VERSION}/json" >/dev/null 2>&1; then
-            echo "SKIP: ${PKG_NAME} ${VERSION} is not on PyPI yet"
-            exit 0
-          fi
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-publisher.tar.gz
-          tar -xzf /tmp/mcp-publisher.tar.gz -C /tmp
-          chmod +x /tmp/mcp-publisher
-          /tmp/mcp-publisher validate
-          /tmp/mcp-publisher login github-oidc
-          ALREADY=$(curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers?search=${PKG_NAME}&_=$(date +%s)" \
-            | python3 -c 'import json,sys; v=sys.argv[1]; d=json.load(sys.stdin); print("yes" if any(s.get("server",s).get("version")==v for s in d.get("servers",[])) else "no")' "$VERSION")
-          if [ "$ALREADY" = "yes" ]; then
-            echo "OK: Official MCP Registry already serves ${PKG_NAME} ${VERSION} (OIDC login & validate verified)"
-            exit 0
-          fi
-          /tmp/mcp-publisher publish
-          echo "DONE: published ${PKG_NAME} ${VERSION} to Official MCP Registry via GitHub OIDC"
+          python3 - <<'PY' | curl -fsS --max-time 20 --retry 3 --retry-all-errors \
+            -H 'Content-Type: application/json; charset=utf-8' \
+            --data-binary @- "$BARK_URL"
+          import json, os
+          print(json.dumps({
+              "device_key": os.environ["BARK_KEY"],
+              "title": f"{os.environ.get('PKG_NAME') or 'mcp'}: Registry OIDC publish failed",
+              "body": f"Official MCP Registry OIDC step failed for {os.environ.get('VERSION') or 'unknown'}. Inspect the GitHub Actions run.",
+              "group": "MCP Release Guard",
+              "url": os.environ["RUN_URL"],
+          }, ensure_ascii=False))
+          PY
