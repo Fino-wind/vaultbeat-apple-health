@@ -286,7 +286,7 @@ def _print_capabilities(caps: dict[str, Any]) -> None:
             print(f"       is still sealing for it - open the app and tap {RESYNC},")
             print("       then re-run.")
             for kind, since in sorted(gated.items()):
-                print(f"       {kind} - one possible cause is an iOS build older than {since}")
+                print(f"       {kind} - one possible cause is an iOS app older than version {since}")
             # The other empty kinds belong in this same block: the `elif`
             # below never runs once one gated kind is empty, so `water` with
             # no data was missing from the terminal while the JSON had it
@@ -311,9 +311,23 @@ def _print_capabilities(caps: dict[str, Any]) -> None:
             print(f"       -> {caps.get('not_checked_note', '')}")
 
 
+def _run_and_close(service: Any, coro: Any) -> Any:
+    """Run one service coroutine and close its pooled HTTP client on the same loop."""
+
+    async def _runner() -> Any:
+        try:
+            return await coro
+        finally:
+            aclose = getattr(service, "aclose", None)
+            if callable(aclose):
+                await aclose()
+
+    return asyncio.run(_runner())
+
+
 def handle_doctor(args: argparse.Namespace) -> int:
     service = _service(args)
-    report = asyncio.run(service.doctor())
+    report = _run_and_close(service, service.doctor())
     if getattr(args, "json", False):
         _print_json(report)
     else:
@@ -392,6 +406,11 @@ UPLOAD_WINDOW_LINE = (
     "a month there returns a week."
 )
 
+#: App Store campaign link printed when `bind` times out waiting for a scan.
+#: `pt=128558141` is the ASC Campaign Provider Token (matching `tether-web/src/lib/appstore.ts`),
+#: NOT the Sales Reports Vendor ID (which Apple drops from Campaigns analytics).
+BIND_APP_STORE_URL = "https://apps.apple.com/app/id6759241985?pt=128558141&ct=ai_agent_cli&mt=8"
+
 
 def _start_binding(service: VaultbeatLocalService, args: argparse.Namespace) -> Any:
     """Opens the pairing session, then — with `--setup-code` — tells the phone that
@@ -407,7 +426,7 @@ def _start_binding(service: VaultbeatLocalService, args: argparse.Namespace) -> 
         api_base_url=args.api_base_url,
     )
     if args.setup_code:
-        asyncio.run(service.report_bind_started(args.setup_code))
+        _run_and_close(service, service.report_bind_started(args.setup_code))
     return session
 
 
@@ -420,7 +439,7 @@ def handle_bind(args: argparse.Namespace) -> int:
     # QR code: it receives bytes, not a screen. Hermes' TUI drops the block
     # characters the code is drawn with, so the user gets a blank gap — and the
     # agent, reading a tool result that plainly contains a QR code, told them
-    # "QR 码已经弹出来了！" (observed 2026-08-17). That is worse than a plain
+    # "The QR code has popped up!" (observed 2026-08-17). That is worse than a plain
     # failure: the user is being pointed confidently at nothing, and concludes
     # they did something wrong.
     #
@@ -454,11 +473,9 @@ def handle_bind(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001 - defence in depth at the stdout boundary
             print(f"(could not draw a QR code: {exc!r} - scan the payload above)")
 
-    result = asyncio.run(
-        service.poll_until_bound(
-            timeout_sec=args.timeout,
-            interval_sec=args.interval,
-        )
+    result = _run_and_close(
+        service,
+        service.poll_until_bound(timeout_sec=args.timeout, interval_sec=args.interval),
     )
     if result.status != "bound":
         # Until 0.2.8 this said only "still pending, re-run poll", which tells a
@@ -471,9 +488,9 @@ def handle_bind(args: argparse.Namespace) -> int:
         # pairing" until 2026-08-17. That was true and is now false: connecting
         # is open to every tier.
         #
-        # 🔴 It must not mention Pro, subscriptions or trials AT ALL, and that is
-        # a product decision, not an omission (owner, 2026-08-17: 宣传语不要说需要
-        # pro。直接吸引过来。app 里面自然能体验到). The first replacement here still
+        # 🔴 It must not mention Pro, subscriptions or trials AT ALL: onboarding
+        # copy invites users to try the app first, then the app shows plan terms.
+        # The first replacement here still
         # said "no subscription needed — 3 days of Pro free", which reads as
         # helpful and is not: it puts a price and a deadline in front of someone
         # who has not yet seen the product work. This text is ACQUISITION copy —
@@ -508,7 +525,7 @@ def handle_bind(args: argparse.Namespace) -> int:
         # not enough to decide.
         print("What the phone side needs:")
         print("  1. Vaultbeat for iOS: free to install, free to connect.")
-        print("     https://apps.apple.com/app/id6759241985?pt=94022652&ct=ai_agent_cli&mt=8")
+        print(f"     {BIND_APP_STORE_URL}")
         print(f"  2. In the app: {CONNECT_SERVER}")
         print("     First time through, the app walks you through setup and the")
         print("     scanner comes last, follow it to the end.")
@@ -613,7 +630,8 @@ def handle_bind(args: argparse.Namespace) -> int:
 
 
 def handle_poll(args: argparse.Namespace) -> int:
-    result = asyncio.run(_service(args).poll_once())
+    service = _service(args)
+    result = _run_and_close(service, service.poll_once())
     _print_json(
         {
             "status": result.status,

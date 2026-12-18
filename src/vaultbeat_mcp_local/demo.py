@@ -538,7 +538,7 @@ def _build_body(rng: random.Random) -> list[DecryptedRecord]:
                 "dayStartDate": _noon(day),
                 "weightKg": weight,
                 "bodyFatPercent": body_fat,
-                "bmi": round(weight / (1.78 * 1.78), 1),
+                "bmi": round(weight / (1.66 * 1.66), 1),
                 "leanBodyMassKg": round(weight * (1 - body_fat / 100), 1),
             }
             out.append(
@@ -567,26 +567,71 @@ def _build_body(rng: random.Random) -> list[DecryptedRecord]:
     return out
 
 
+def _attach_demo_reproductive_events(
+    payload: dict[str, Any], day: date, back: int, rng: random.Random
+) -> None:
+    """Populate realistic synthetic reproductive events & BBT for recent cycles."""
+
+    cday = _cycle_day(back)
+    if back < 45 and back % 7 != 6:
+        base_bbt = 36.26 if cday < _LUTEAL_SHIFT_CYCLE_DAY else 36.62
+        payload["basalBodyTemperatureCelsius"] = round(base_bbt + rng.uniform(-0.08, 0.08), 2)
+
+    if back >= 50:
+        return
+
+    if cday == 0:
+        payload["contraceptives"] = [
+            {"startDate": _iso(_dt(day, 9, 0)), "endDate": _iso(_dt(day, 9, 1)), "value": "oral"}
+        ]
+    elif cday == 10:
+        payload["cervicalMucus"] = [
+            {"startDate": _iso(_dt(day, 10, 0)), "endDate": _iso(_dt(day, 10, 1)), "value": "creamy"}
+        ]
+    elif cday == 11:
+        payload["ovulationTests"] = [
+            {"startDate": _iso(_dt(day, 8, 30)), "endDate": _iso(_dt(day, 8, 35)), "value": "negative"}
+        ]
+    elif cday == 12:
+        payload["sexualActivity"] = [
+            {"startDate": _iso(_dt(day, 21, 30)), "endDate": _iso(_dt(day, 22, 0)), "protectionUsed": True}
+        ]
+    elif cday == 13:
+        payload["ovulationTests"] = [
+            {"startDate": _iso(_dt(day, 8, 30)), "endDate": _iso(_dt(day, 8, 35)), "value": "lh_surge"}
+        ]
+        payload["cervicalMucus"] = [
+            {"startDate": _iso(_dt(day, 10, 15)), "endDate": _iso(_dt(day, 10, 16)), "value": "egg_white"}
+        ]
+    elif cday == 14 and back > 20:
+        payload["intermenstrualBleeding"] = [
+            {"startDate": _iso(_dt(day, 11, 0)), "endDate": _iso(_dt(day, 13, 0))}
+        ]
+    elif cday == 16:
+        payload["sexualActivity"] = [
+            {"startDate": _iso(_dt(day, 22, 0)), "endDate": _iso(_dt(day, 22, 30)), "protectionUsed": None}
+        ]
+    elif cday == 20 and back > 20:
+        payload["progesteroneTests"] = [
+            {"startDate": _iso(_dt(day, 9, 0)), "endDate": _iso(_dt(day, 9, 5)), "value": "positive"}
+        ]
+    elif cday == 26 and back > 20:
+        payload["pregnancyTests"] = [
+            {"startDate": _iso(_dt(day, 7, 30)), "endDate": _iso(_dt(day, 7, 35)), "value": "negative"}
+        ]
+
+
 def _build_menstrual(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, samples: [{startDate, endDate, flow}]}`.
+    """`{dayID, dayStartDate, samples, plus optional reproductive fields & BBT}`.
 
-    Owner only. Two reasons, and the second one is the interesting one:
-
-    * iOS writes a menstrual blob only for days that HAVE flow samples, so the
-      dataset is ~5 days per cycle rather than one per day.
-    * `_wrist_readings_for_owner` only calibrates ovulation when there is
-      EXACTLY ONE menstrual owner and that owner also owns the wrist-temp
-      blobs. Wrist temp is `.ownDevicesOnly`, so putting the cycle on the
-      partner would make that path unreachable — and it is the most
-      sophisticated inference the product does. The app is gender-neutral by
-      design (whoever tracks, benefits), so the same person logging squats and
-      a cycle is the intended shape, not an oddity.
-
-    Flow stays light/medium. `heavy` is a perfectly ordinary HealthKit value,
-    but nothing in a first-contact dataset needs to be at the top of a scale.
+    Owner only so `_wrist_readings_for_owner` calibrates ovulation on the single
+    cycle owner while partner wrist-temp rows exercise same-owner filtering (#149).
+    Includes non-bleeding reproductive days (BBT, ovulation/progesterone/pregnancy
+    tests, cervical mucus, sexual activity, contraceptives, mid-cycle spotting)
+    to verify they never distort cycle-start detection.
     """
 
-    out: list[DecryptedRecord] = []
+    by_back: dict[int, dict[str, Any]] = {}
     flows = ("medium", "medium", "light", "light", "unspecified")
     for start_back in _CYCLE_STARTS_BACK:
         for offset in range(_PERIOD_LENGTH_DAYS):
@@ -594,7 +639,7 @@ def _build_menstrual(rng: random.Random) -> list[DecryptedRecord]:
             if back < 0 or back >= DEMO_CYCLE_DAYS:
                 continue
             day = _day(back)
-            payload = {
+            by_back[back] = {
                 "dayID": f"menstrual-{_epoch(day)}",
                 "dayStartDate": _noon(day),
                 "samples": [
@@ -605,25 +650,74 @@ def _build_menstrual(rng: random.Random) -> list[DecryptedRecord]:
                     }
                 ],
             }
-            out.append(
-                _record(
-                    "menstrual",
-                    day.isoformat(),
-                    owner=DEMO_OWNER_ID,
-                    payload=payload,
-                    created_at=_uploaded(day),
-                )
-            )
-    return out
+
+    for back in range(50):
+        day = _day(back)
+        payload = by_back.get(back)
+        if payload is None:
+            candidate: dict[str, Any] = {
+                "dayID": f"menstrual-{_epoch(day)}",
+                "dayStartDate": _noon(day),
+                "samples": [],
+            }
+            _attach_demo_reproductive_events(candidate, day, back, rng)
+            if len(candidate) > 3:
+                by_back[back] = candidate
+        else:
+            _attach_demo_reproductive_events(payload, day, back, rng)
+
+    return [
+        _record(
+            "menstrual",
+            _day(back).isoformat(),
+            owner=DEMO_OWNER_ID,
+            payload=by_back[back],
+            created_at=_uploaded(_day(back)),
+        )
+        for back in sorted(by_back)
+    ]
+
+
+def _extended_activity_fields(
+    rng: random.Random, back: int, wave: float, *, is_partner: bool = False
+) -> dict[str, Any]:
+    """Synthetic vitals, mobility, audio, daylight, and flights inside activity blobs."""
+
+    bias = -0.06 if is_partner else 0.0
+    extra: dict[str, Any] = {
+        "flightsClimbed": int(max(1, (7 if is_partner else 9) + wave * 3 + rng.randint(-3, 4))),
+        "timeInDaylightMinutes": round(
+            max(12.0, (48.0 if is_partner else 60.0) + wave * 16.0 + rng.uniform(-14.0, 22.0)), 1
+        ),
+        "walkingHeartRateAvgBpm": round((100.0 if is_partner else 95.0) + rng.uniform(-5.0, 5.5), 1),
+        "oxygenSaturationPct": min(100.0, round(98.2 + rng.uniform(-1.0, 1.1), 1)),
+        "breathingDisturbancesPerHour": round(max(0.2, 2.2 + rng.uniform(-1.0, 1.5)), 2),
+        "walkingSpeedMps": round(1.34 + bias + rng.uniform(-0.09, 0.11), 2),
+        "walkingStepLengthMeters": round(0.73 + bias + rng.uniform(-0.04, 0.04), 3),
+        "walkingAsymmetryPct": round(max(0.4, 2.0 + rng.uniform(-0.9, 1.3)), 2),
+        "walkingDoubleSupportPct": round(27.6 + rng.uniform(-1.3, 1.5), 1),
+        "environmentalAudioDb": round(63.0 + rng.uniform(-5.0, 6.5), 1),
+    }
+    if back % 2 == 0:
+        extra["heartRateRecovery1MinBpm"] = round(
+            (28.0 if is_partner else 32.0) + rng.uniform(-4.0, 4.5), 1
+        )
+    if back % 5 == 0:
+        extra["bodyTemperatureCelsius"] = round(36.6 + rng.uniform(-0.2, 0.25), 2)
+    if back % 3 == 0:
+        extra["walkingSteadinessPct"] = min(100.0, round(88.5 + rng.uniform(-3.0, 3.5), 1))
+    if back % 5 != 4:
+        extra["headphoneAudioDb"] = round(68.5 + rng.uniform(-5.5, 6.0), 1)
+    return extra
 
 
 def _build_activity(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, stepCount, activeEnergyKcal, exerciseMinutes, standMinutes, distanceMeters}`.
+    """`{dayID, dayStartDate, stepCount, activeEnergyKcal, exerciseMinutes, standMinutes, distanceMeters, ...}`.
 
-    Owner only (`.ownDevicesOnly` — no partner envelope is ever sealed).
+    Both partners (shared when partner AI access is enabled, #149).
     `standMinutes` really is minutes (`appleStandTime`), not stand hours.
-    `activeEnergyKcal` is the half of TDEE that `get_total_energy_burned` joins
-    against basal, so the two kinds have to cover the same days.
+    `activeEnergyKcal` is the half of TDEE that `total_energy_burned` joins
+    against basal, so the two kinds have to cover the same days for each owner.
     """
 
     out: list[DecryptedRecord] = []
@@ -631,7 +725,7 @@ def _build_activity(rng: random.Random) -> list[DecryptedRecord]:
         day = _day(back)
         wave = _week_wave(back)
         steps = int(9600 + wave * 1900 + rng.uniform(-1700, 1700))
-        payload = {
+        payload: dict[str, Any] = {
             "dayID": f"activity-{_epoch(day)}",
             "dayStartDate": _noon(day),
             "stepCount": steps,
@@ -639,6 +733,7 @@ def _build_activity(rng: random.Random) -> list[DecryptedRecord]:
             "exerciseMinutes": int(max(12, 38 + wave * 14 + rng.uniform(-14, 20))),
             "standMinutes": int(240 + wave * 40 + rng.uniform(-45, 60)),
             "distanceMeters": round(steps * rng.uniform(0.68, 0.76), 1),
+            **_extended_activity_fields(rng, back, wave, is_partner=False),
         }
         out.append(
             _record(
@@ -649,15 +744,34 @@ def _build_activity(rng: random.Random) -> list[DecryptedRecord]:
                 created_at=_uploaded(day),
             )
         )
+        if back < 30:
+            p_steps = int(7800 + wave * 1400 + rng.uniform(-1200, 1200))
+            out.append(
+                _record(
+                    "activity",
+                    f"{day.isoformat()}-p",
+                    owner=DEMO_PARTNER_ID,
+                    payload={
+                        "dayID": f"activity-{_epoch(day)}",
+                        "dayStartDate": _noon(day),
+                        "stepCount": p_steps,
+                        "activeEnergyKcal": round(320 + wave * 80 + rng.uniform(-60, 90), 1),
+                        "exerciseMinutes": int(max(10, 28 + wave * 10 + rng.uniform(-10, 14))),
+                        "standMinutes": int(210 + wave * 30 + rng.uniform(-35, 45)),
+                        "distanceMeters": round(p_steps * rng.uniform(0.65, 0.72), 1),
+                        **_extended_activity_fields(rng, back, wave, is_partner=True),
+                    },
+                    created_at=_uploaded(day),
+                )
+            )
     return out
 
 
 def _build_resting_hr(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, restingHeartRateBPM}` — owner only.
+    """`{dayID, dayStartDate, restingHeartRateBPM}` — both partners (#149).
 
-    Drifts from ~57 down to ~53 over the window: the ordinary effect of four
-    months of consistent training, and the direction that reads as reassuring
-    rather than alarming.
+    Owner drifts from ~57 down to ~53 over the window: the ordinary effect of
+    four months of consistent training. Partner stays steady around ~61 bpm.
     """
 
     out: list[DecryptedRecord] = []
@@ -677,6 +791,20 @@ def _build_resting_hr(rng: random.Random) -> list[DecryptedRecord]:
                 created_at=_uploaded(day),
             )
         )
+        if back < 30:
+            out.append(
+                _record(
+                    "resting_hr",
+                    f"{day.isoformat()}-p",
+                    owner=DEMO_PARTNER_ID,
+                    payload={
+                        "dayID": f"resting_hr-{_epoch(day)}",
+                        "dayStartDate": _noon(day),
+                        "restingHeartRateBPM": round(61.0 + rng.uniform(-1.6, 1.6), 1),
+                    },
+                    created_at=_uploaded(day),
+                )
+            )
     return out
 
 
@@ -692,12 +820,53 @@ _WORKOUT_PLAN: dict[int, tuple[str, int, int]] = {
 }
 
 
+def _build_partner_workouts(rng: random.Random) -> list[DecryptedRecord]:
+    """Partner workouts over the last 30 days on Tue/Thu/Sat (#149)."""
+    partner_plan: dict[int, tuple[str, int, int]] = {
+        1: ("Yoga", 35, 50),
+        3: ("Walking", 30, 45),
+        5: ("Cycling", 40, 55),
+    }
+    out: list[DecryptedRecord] = []
+    for back in range(30):
+        day = _day(back)
+        plan = partner_plan.get(day.weekday())
+        if plan is None:
+            continue
+        activity_type, low, high = plan
+        minutes = rng.randint(low, high)
+        start = _dt(day, 18 if activity_type == "Yoga" else 9, rng.randint(0, 35))
+        end = start + timedelta(minutes=minutes)
+        payload: dict[str, Any] = {
+            "workoutID": f"workout-p-{_epoch(day)}",
+            "activityType": activity_type,
+            "startDate": _iso(start),
+            "endDate": _iso(end),
+            "durationSeconds": float(minutes * 60),
+            "activeKcal": round(minutes * rng.uniform(3.5, 6.2), 1),
+        }
+        if activity_type in ("Walking", "Cycling"):
+            payload["distanceMeters"] = round(
+                minutes * (rng.uniform(220.0, 260.0) if activity_type == "Cycling" else rng.uniform(75.0, 90.0)),
+                1,
+            )
+        out.append(
+            _record(
+                "workout",
+                f"{day.isoformat()}-p",
+                owner=DEMO_PARTNER_ID,
+                payload=payload,
+                created_at=_uploaded(day),
+            )
+        )
+    return out
+
+
 def _build_workout(rng: random.Random) -> list[DecryptedRecord]:
     """`{workoutID, activityType, startDate, endDate, durationSeconds, activeKcal, distanceMeters}`.
 
-    Owner only. Five sessions a week on a fixed weekday plan, so the schedule
-    is legible instead of looking like noise — the point of a demo is that the
-    reader can tell at a glance that the data means something.
+    Both partners (#149). Owner runs five sessions a week on a fixed weekday
+    plan; partner logs Tue/Thu/Sat sessions over the last 30 days.
     """
 
     out: list[DecryptedRecord] = []
@@ -738,11 +907,12 @@ def _build_workout(rng: random.Random) -> list[DecryptedRecord]:
                 created_at=_uploaded(day),
             )
         )
+    out.extend(_build_partner_workouts(rng))
     return out
 
 
 def _build_mindfulness(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, sessionCount, totalMinutes}` — owner only, ~4 days a week."""
+    """`{dayID, dayStartDate, sessionCount, totalMinutes}` — ~4 days a week (primary-account fixture; shareable under #149)."""
 
     out: list[DecryptedRecord] = []
     for back in range(DEMO_DAYS):
@@ -769,7 +939,7 @@ def _build_mindfulness(rng: random.Random) -> list[DecryptedRecord]:
 
 
 def _build_hrv(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, sdnnMilliseconds}` — RAW per-sample, owner only.
+    """`{dayID, dayStartDate, sdnnMilliseconds}` — RAW per-sample (primary-account fixture; shareable under #149).
 
     Only the last 14 days, because the raw kind's rolling window is 3 days and
     everything older arrives via history backfill (Invariant 25's dual track:
@@ -803,11 +973,11 @@ def _build_hrv(rng: random.Random) -> list[DecryptedRecord]:
 
 
 def _build_hrv_hourly(rng: random.Random) -> list[DecryptedRecord]:
-    """`{hourID, hourStartDate, avgSdnnMilliseconds, sampleCount}` — owner only, 30 days.
+    """`{hourID, hourStartDate, avgSdnnMilliseconds, sampleCount}` — both partners (#149).
 
-    Nine buckets a day, not twenty-four: a Watch measures HRV mostly while you
-    sleep plus the odd daytime reading, and a full 24×30 grid would be a
-    fiction that happens to be bigger.
+    Owner has 30 days (9 buckets/day); partner has 14 days (6 buckets/day).
+    A Watch measures HRV mostly while you sleep plus the odd daytime reading,
+    so a sparse hourly grid is faithful rather than a synthetic 24x30 block.
 
     🔴 `hourStartDate` MUST be hour-aligned UTC (Invariant 26): the nightly
     dedup RPC buckets by `unix_seconds / 3600`, so an off-the-hour anchor
@@ -817,6 +987,7 @@ def _build_hrv_hourly(rng: random.Random) -> list[DecryptedRecord]:
     out: list[DecryptedRecord] = []
     night_hours = (0, 1, 2, 3, 4, 5)
     day_hours = (9, 13, 20)
+    partner_hours = (1, 2, 3, 4, 10, 19)
     for back in range(30):
         day = _day(back)
         for hour in night_hours + day_hours:
@@ -838,33 +1009,50 @@ def _build_hrv_hourly(rng: random.Random) -> list[DecryptedRecord]:
                     created_at=_uploaded(day),
                 )
             )
+        if back < 14:
+            for hour in partner_hours:
+                asleep = hour < 6
+                out.append(
+                    _record(
+                        "hrv_hourly",
+                        f"{day.isoformat()}-{hour:02d}-p",
+                        owner=DEMO_PARTNER_ID,
+                        payload={
+                            "hourID": f"hrv_hourly-{int(_dt(day, hour).timestamp())}",
+                            "hourStartDate": _iso(_dt(day, hour)),
+                            "avgSdnnMilliseconds": round(
+                                rng.uniform(50.0, 68.0) if asleep else rng.uniform(34.0, 48.0), 1
+                            ),
+                            "sampleCount": rng.randint(2, 6) if asleep else rng.randint(1, 2),
+                        },
+                        created_at=_uploaded(day),
+                    )
+                )
     return out
 
 
 def _build_wrist_temp(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, temperatureDeltaCelsius}` — owner only, one reading a night.
+    """`{dayID, dayStartDate, temperatureDeltaCelsius}` — both partners (#149), one reading a night.
 
-    Shaped as a real biphasic curve: slightly below baseline in the follicular
-    phase, ~0.35 °C higher from `_LUTEAL_SHIFT_CYCLE_DAY` onward. That is what
-    makes `detect_ovulation_from_wrist_temp` fire, which in turn re-anchors the
-    next-period prediction to `ovulation + 14` in `get_menstrual_cycle` — the
-    one place two kinds combine into something neither could say alone, and
-    therefore the single best thing this demo can show.
-
-    Noise is kept at ±0.03 °C on purpose. The detector's threshold is +0.15 °C
-    over a 6-reading median; wider noise could trip a false shift early in the
-    follicular phase and hand the demo an ovulation date that means nothing.
+    Note: `temperatureDeltaCelsius` is a wire-contract misnomer that carries
+    the absolute sleeping wrist temperature (~35-37 °C). Owner's curve is
+    biphasic around ~36.1 °C (`36.02 °C` follicular, `36.45 °C` luteal from
+    `_LUTEAL_SHIFT_CYCLE_DAY` onward) so `detect_ovulation_from_wrist_temp`
+    fires and re-anchors the next-period prediction to `ovulation + 14`.
+    Noise stays at ±0.03 °C so the +0.15 °C 3-over-6 shift detector never trips
+    a false shift early in the follicular phase. Partner carries 30 nights
+    around ~36.25 °C.
     """
 
     out: list[DecryptedRecord] = []
     for back in range(DEMO_DAYS):
         day = _day(back)
         luteal = _cycle_day(back) >= _LUTEAL_SHIFT_CYCLE_DAY
-        delta = (0.35 if luteal else -0.08) + rng.uniform(-0.03, 0.03)
+        temp = (36.45 if luteal else 36.02) + rng.uniform(-0.03, 0.03)
         payload = {
             "dayID": f"wrist_temp-{_epoch(day)}",
             "dayStartDate": _noon(day),
-            "temperatureDeltaCelsius": round(delta, 2),
+            "temperatureDeltaCelsius": round(temp, 2),
         }
         out.append(
             _record(
@@ -875,11 +1063,25 @@ def _build_wrist_temp(rng: random.Random) -> list[DecryptedRecord]:
                 created_at=_uploaded(day),
             )
         )
+        if back < 30:
+            out.append(
+                _record(
+                    "wrist_temp",
+                    f"{day.isoformat()}-p",
+                    owner=DEMO_PARTNER_ID,
+                    payload={
+                        "dayID": f"wrist_temp-{_epoch(day)}",
+                        "dayStartDate": _noon(day),
+                        "temperatureDeltaCelsius": round(36.25 + rng.uniform(-0.12, 0.12), 2),
+                    },
+                    created_at=_uploaded(day),
+                )
+            )
     return out
 
 
 def _build_vo2max(rng: random.Random) -> list[DecryptedRecord]:
-    """`{sampleID, sampleStartDate, vo2MaxMlKgMin}` — owner only, Sundays only.
+    """`{sampleID, sampleStartDate, vo2MaxMlKgMin}` — Sundays only (primary-account fixture; shareable under #149).
 
     Sparse by nature, not by laziness: Apple only computes VO₂ max during an
     outdoor walk/run/hike of ~20 minutes or more, so ~17 samples across four
@@ -938,12 +1140,12 @@ def _build_profile(rng: random.Random) -> list[DecryptedRecord]:
 
 
 def _build_basal_energy(rng: random.Random) -> list[DecryptedRecord]:
-    """`{sampleID, sampleStartDate, basalEnergyKcal}` — owner only, hourly, 30 days.
+    """`{sampleID, sampleStartDate, basalEnergyKcal}` — both partners (#149), hourly, 30 days.
 
     Hourly buckets (Invariant 24: the raw stream is ~177 samples/day/person and
     has no structural ceiling, so iOS aggregates before upload). 24 × 30 = 720
-    records summing to ~1750 kcal/day, which `get_total_energy_burned` adds to
-    `activity.active_energy_kcal` for a real TDEE.
+    records per person summing to ~1750 kcal/day (owner) and ~1420 kcal/day
+    (partner), which `total_energy_burned` adds to `activity.active_energy_kcal`.
 
     🔴 Hour-aligned UTC, same reason as `hrv_hourly`.
     """
@@ -967,6 +1169,21 @@ def _build_basal_energy(rng: random.Random) -> list[DecryptedRecord]:
                     f"{day.isoformat()}-{hour:02d}",
                     owner=DEMO_OWNER_ID,
                     payload=payload,
+                    created_at=_uploaded(day),
+                )
+            )
+            out.append(
+                _record(
+                    "basal_energy",
+                    f"{day.isoformat()}-{hour:02d}-p",
+                    owner=DEMO_PARTNER_ID,
+                    payload={
+                        "sampleID": f"basal_energy-{int(_dt(day, hour).timestamp())}",
+                        "sampleStartDate": _iso(_dt(day, hour)),
+                        "basalEnergyKcal": round(
+                            (rng.uniform(52.0, 57.0) if asleep else rng.uniform(58.0, 65.0)), 1
+                        ),
+                    },
                     created_at=_uploaded(day),
                 )
             )
@@ -1086,6 +1303,43 @@ def _build_reported_symptoms() -> list[DecryptedRecord]:
     return out
 
 
+def _build_partner_state_of_mind(rng: random.Random) -> list[DecryptedRecord]:
+    """Partner Apple Health state-of-mind days over the last 30 days."""
+    pleasant = ("calm", "content", "grateful", "happy", "peaceful")
+    unpleasant = ("drained", "stressed", "worried")
+    areas = ("work", "partner", "fitness", "health", "selfCare")
+    out: list[DecryptedRecord] = []
+    for back in range(30):
+        if rng.random() < 0.35:
+            continue
+        day = _day(back)
+        valence = round(rng.uniform(-0.35, 0.75), 2)
+        out.append(
+            _record(
+                "state_of_mind",
+                f"{day.isoformat()}-p",
+                owner=DEMO_PARTNER_ID,
+                payload={
+                    "dayID": f"state_of_mind-demo0002-{_epoch(day)}",
+                    "dayStartDate": _noon(day),
+                    "samples": [
+                        {
+                            "sampleID": f"5a3d0000-0000-4000-a000-{back:012d}",
+                            "startDate": _iso(_local_dt(day, 21.0)),
+                            "kind": "dailyMood",
+                            "valence": valence,
+                            "labels": [rng.choice(unpleasant if valence < 0 else pleasant)],
+                            "associations": [rng.choice(areas)],
+                            "sourceName": "Health",
+                        }
+                    ],
+                },
+                created_at=_uploaded(day),
+            )
+        )
+    return out
+
+
 def _build_state_of_mind(rng: random.Random) -> list[DecryptedRecord]:
     """Both shapes of `state_of_mind` (GitHub #13).
 
@@ -1152,6 +1406,7 @@ def _build_state_of_mind(rng: random.Random) -> list[DecryptedRecord]:
             )
         )
     out.extend(_build_ai_moods())
+    out.extend(_build_partner_state_of_mind(rng))
     return out
 
 
@@ -1444,6 +1699,111 @@ def _build_food(rng: random.Random) -> list[DecryptedRecord]:
     return out
 
 
+_DEMO_OWNER_SEXUAL_SPECS: tuple[
+    tuple[int, str, float, bool | None, str | None, int | None, str | None], ...
+] = (
+    (2, "intercourse", 22.25, True, "condom", 25, "Evening together"),
+    (5, "masturbation", 23.0, None, None, 15, None),
+    (8, "intercourse", 21.75, True, "condom", 30, None),
+    (11, "masturbation", 22.5, None, None, 12, None),
+    (14, "intercourse", 21.5, False, "none", 20, None),
+    (19, "masturbation", 23.25, None, None, 10, None),
+    (23, "intercourse", 22.0, True, "condom", 28, None),
+)
+_DEMO_PARTNER_SEXUAL_SPECS: tuple[tuple[int, float, bool | None, str | None, int | None], ...] = (
+    (2, 22.25, True, "condom", 25),
+    (8, 21.75, True, "condom", 30),
+    (14, 21.5, False, "none", 20),
+    (23, 22.0, True, "condom", 28),
+)
+
+
+def _sexual_activity_demo_record(
+    rng: random.Random,
+    *,
+    owner: str,
+    tag: str,
+    idx: int,
+    back: int,
+    activity_type: str,
+    hour: float,
+    prot_used: bool | None,
+    prot_type: str | None,
+    duration: int | None,
+    note: str | None,
+) -> DecryptedRecord:
+    day = _day(back)
+    occurred = _dt(day, hour)
+    end = occurred + timedelta(minutes=duration) if duration is not None else None
+    return _record(
+        "sexual_activity",
+        f"{day.isoformat()}-{tag}-{idx}",
+        owner=owner,
+        payload={
+            "entryID": f"sexual_activity-demo{idx:028x}",
+            "activityType": activity_type,
+            "occurredAt": _iso(occurred),
+            "endDate": _iso(end) if end is not None else None,
+            "protectionUsed": prot_used,
+            "protectionType": prot_type,
+            "durationMinutes": duration,
+            "notes": note,
+            "source": "ai_agent",
+            "updatedAt": _iso(occurred + timedelta(minutes=rng.randint(1, 5))),
+            "deleted": False,
+        },
+        created_at=_uploaded(day),
+    )
+
+
+def _build_sexual_activity(rng: random.Random) -> list[DecryptedRecord]:
+    """Synthetic sexual activity entries (GitHub #38, #150).
+
+    Owner has both `intercourse` and `masturbation` entries (including an
+    intercourse entry on back=8 within +/-2h of the menstrual HealthKit sample
+    to demonstrate collision deduplication). Partner has `intercourse` entries
+    ONLY - masturbation is strictly personal-only and never sealed for partner.
+    """
+
+    out = [
+        _sexual_activity_demo_record(
+            rng,
+            owner=DEMO_OWNER_ID,
+            tag="o",
+            idx=idx,
+            back=back,
+            activity_type=kind,
+            hour=hour,
+            prot_used=prot_used,
+            prot_type=prot_type,
+            duration=duration,
+            note=note,
+        )
+        for idx, (back, kind, hour, prot_used, prot_type, duration, note) in enumerate(
+            _DEMO_OWNER_SEXUAL_SPECS, 1
+        )
+    ]
+    out.extend(
+        _sexual_activity_demo_record(
+            rng,
+            owner=DEMO_PARTNER_ID,
+            tag="p",
+            idx=100 + idx,
+            back=back,
+            activity_type="intercourse",
+            hour=hour,
+            prot_used=prot_used,
+            prot_type=prot_type,
+            duration=duration,
+            note=None,
+        )
+        for idx, (back, hour, prot_used, prot_type, duration) in enumerate(
+            _DEMO_PARTNER_SEXUAL_SPECS, 1
+        )
+    )
+    return out
+
+
 # ── Registry + coverage ──────────────────────────────────────────────────────
 
 #: Keys are checked against the IMPORTED `KNOWN_METRIC_TYPES`, never against a
@@ -1468,6 +1828,7 @@ _BUILDERS: dict[str, Callable[[random.Random], list[DecryptedRecord]]] = {
     "food": _build_food,
     "profile": _build_profile,
     "state_of_mind": _build_state_of_mind,
+    "sexual_activity": _build_sexual_activity,
 }
 
 

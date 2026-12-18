@@ -47,8 +47,8 @@ def test_batch_rejects_empty_and_mistyped_inputs_before_writing(tmp_path: Path) 
         service.log_food_batch(
             entries=[
                 "not-an-object",
-                {"date": 20261124, "meals": [{"items": [{"food": "苹果"}]}]},
-                {"date": "2026-11-24", "meals": [{"items": [{"food": "苹果"}]}], "note": 42},
+                {"date": 20261124, "meals": [{"items": [{"food": "apple"}]}]},
+                {"date": "2026-11-24", "meals": [{"items": [{"food": "apple"}]}], "note": 42},
                 {"date": "2026-11-24"},
             ]
         )
@@ -94,7 +94,7 @@ def test_repeating_a_replace_batch_reuses_the_day_and_does_not_duplicate_it(tmp_
     service, _cloud, _public_key = _bound_service_with_owner_identity(tmp_path)
     entry = {
         "date": "2026-11-30",
-        "meals": [{"name": "lunch", "items": [{"food": "米饭", "kcal": 230}]}],
+        "meals": [{"name": "lunch", "items": [{"food": "rice", "kcal": 230}]}],
     }
 
     first = asyncio.run(service.log_food_batch(entries=[entry], mode="replace", compact=True))
@@ -105,7 +105,7 @@ def test_repeating_a_replace_batch_reuses_the_day_and_does_not_duplicate_it(tmp_
 
     summary = asyncio.run(service.food_summary(fresh=True))
     assert summary["day_count"] == 1
-    assert summary["days"][0]["meals"][0]["items"] == [{"food": "米饭", "kcal": 230}]
+    assert summary["days"][0]["meals"][0]["items"] == [{"food": "rice", "kcal": 230}]
 
 
 def test_compact_with_no_nutrition_uses_null_not_zero(tmp_path: Path) -> None:
@@ -113,7 +113,7 @@ def test_compact_with_no_nutrition_uses_null_not_zero(tmp_path: Path) -> None:
     asyncio.run(
         service.log_food_entry(
             date="2026-11-30",
-            meals=[{"name": "lunch", "items": [{"food": "苹果"}, {"food": "香蕉", "proteinGrams": 1}]}],
+            meals=[{"name": "lunch", "items": [{"food": "apple"}, {"food": "banana", "proteinGrams": 1}]}],
         )
     )
     compact = asyncio.run(
@@ -168,7 +168,7 @@ def test_edit_selectors_refuse_booleans_and_out_of_range_indexes(tmp_path: Path)
     asyncio.run(
         service.log_food_entry(
             date="2026-11-30",
-            meals=[{"name": "lunch", "items": [{"food": "苹果"}]}],
+            meals=[{"name": "lunch", "items": [{"food": "apple"}]}],
         )
     )
     writes_before = len(cloud.write_calls)
@@ -204,8 +204,8 @@ def test_batch_and_compact_write_the_local_day_under_a_negative_offset(
         result = asyncio.run(
             service.log_food_batch(
                 entries=[
-                    {"date": "2026-07-05", "meals": [{"items": [{"food": "苹果"}]}]},
-                    {"date": "2026-07-06", "meals": [{"items": [{"food": "香蕉"}]}]},
+                    {"date": "2026-07-05", "meals": [{"items": [{"food": "apple"}]}]},
+                    {"date": "2026-07-06", "meals": [{"items": [{"food": "banana"}]}]},
                 ],
                 compact=True,
             )
@@ -260,8 +260,8 @@ def test_batch_syncs_twice_refuses_append_notes_and_duplicates_and_auto_compacts
     asyncio.run(
         service.log_food_entry(
             date="2026-11-24",
-            meals=[{"name": "lunch", "items": [{"food": "鸡蛋"}]}],
-            note="重要备注",
+            meals=[{"name": "lunch", "items": [{"food": "egg"}]}],
+            note="important note",
         )
     )
     writes_before = len(cloud.write_calls)
@@ -271,7 +271,7 @@ def test_batch_syncs_twice_refuses_append_notes_and_duplicates_and_auto_compacts
             entries=[
                 {
                     "date": "2026-11-24",
-                    "meals": [{"name": "dinner", "items": [{"food": "牛奶"}]}],
+                    "meals": [{"name": "dinner", "items": [{"food": "milk"}]}],
                     "note": "",
                 }
             ],
@@ -285,8 +285,8 @@ def test_batch_syncs_twice_refuses_append_notes_and_duplicates_and_auto_compacts
     dup_dates = asyncio.run(
         service.log_food_batch(
             entries=[
-                {"date": "2026-11-25", "meals": [{"items": [{"food": "苹果"}]}]},
-                {"date": "2026-11-25", "meals": [{"items": [{"food": "香蕉"}]}]},
+                {"date": "2026-11-25", "meals": [{"items": [{"food": "apple"}]}]},
+                {"date": "2026-11-25", "meals": [{"items": [{"food": "banana"}]}]},
             ],
             mode="replace",
         )
@@ -295,7 +295,7 @@ def test_batch_syncs_twice_refuses_append_notes_and_duplicates_and_auto_compacts
     assert dup_dates["written_days"] == 0
     assert "duplicate date 2026-11-25" in dup_dates["failures"][0]["error"]
     assert len(cloud.write_calls) == writes_before
-    assert asyncio.run(service.food_summary(fresh=True))["days"][0]["note"] == "重要备注"
+    assert asyncio.run(service.food_summary(fresh=True))["days"][0]["note"] == "important note"
 
     sync_calls = 0
     original_sync = cloud.sync
@@ -314,9 +314,9 @@ def test_batch_syncs_twice_refuses_append_notes_and_duplicates_and_auto_compacts
                     "name": meal_name,
                     "items": [
                         {
-                            "food": f"菜品{k}",
-                            "portion": "一份300g",
-                            "note": "详细备注" * 40,
+                            "food": f"dish-{k}",
+                            "portion": "1 serving 300g",
+                            "note": "detailed note " * 40,
                             "kcal": 300,
                         }
                         for k in range(4)
@@ -360,32 +360,32 @@ def test_update_food_item_refuses_nan_conflicts_and_skips_noop_writes(tmp_path: 
     asyncio.run(
         service.log_food_entry(
             date="2026-11-30",
-            meals=[{"name": "lunch", "items": [{"food": "苹果", "kcal": 80}]}],
+            meals=[{"name": "lunch", "items": [{"food": "apple", "kcal": 80}]}],
         )
     )
     writes_before = len(cloud.write_calls)
 
     with pytest.raises(VaultbeatArgumentRefusedError, match="at least one field"):
-        asyncio.run(service.update_food_item(date="2026-11-30", meal="lunch", item="苹果"))
+        asyncio.run(service.update_food_item(date="2026-11-30", meal="lunch", item="apple"))
     with pytest.raises(VaultbeatArgumentRefusedError, match="finite"):
         asyncio.run(
-            service.update_food_item(date="2026-11-30", meal="lunch", item="苹果", kcal=float("nan"))
+            service.update_food_item(date="2026-11-30", meal="lunch", item="apple", kcal=float("nan"))
         )
     with pytest.raises(VaultbeatArgumentRefusedError, match="finite"):
         asyncio.run(
-            service.update_food_item(date="2026-11-30", meal="lunch", item="苹果", kcal=float("inf"))
+            service.update_food_item(date="2026-11-30", meal="lunch", item="apple", kcal=float("inf"))
         )
     with pytest.raises(VaultbeatArgumentRefusedError, match="both set and clear"):
         asyncio.run(
             service.update_food_item(
-                date="2026-11-30", meal="lunch", item="苹果", kcal=100, clear_fields=["kcal"]
+                date="2026-11-30", meal="lunch", item="apple", kcal=100, clear_fields=["kcal"]
             )
         )
     assert len(cloud.write_calls) == writes_before
 
     # Idempotent update (same value) skips cloud write cleanly.
     noop = asyncio.run(
-        service.update_food_item(date="2026-11-30", meal="lunch", item="苹果", kcal=80)
+        service.update_food_item(date="2026-11-30", meal="lunch", item="apple", kcal=80)
     )
     assert noop["skipped_write"] is True
     assert noop["item"]["changed_fields"] == []

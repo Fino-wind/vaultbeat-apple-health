@@ -1,9 +1,9 @@
 """A QR code drawn into a GBK pipe took the whole pairing down with it.
 
 Seen 2026-09-11 in a screenshot of a Codex session pairing on Windows: the agent
-said "Windows 终端的 GBK 编码把二维码字符弄坏了" and went off to generate a PNG by
-hand. It was right about the cause and wrong about the severity — this was not a
-cosmetic problem.
+noted that GBK encoding on the Windows terminal corrupted the QR characters and
+went off to generate a PNG by hand. It was right about the cause and wrong about
+the severity — this was not a cosmetic problem.
 
 ⚠️ Who was at that keyboard is not recorded, and the first version of this file
 said "reported by a user" — which was an inference, not something the screenshot
@@ -160,7 +160,7 @@ def test_the_note_states_what_was_done_never_that_the_code_is_unreadable() -> No
     Because the bytes go out as UTF-8 whatever stdout claims, a UTF-8-decoding
     agent — nearly all of them — receives an INTACT code and would be reading a
     flat contradiction of what is in front of it. That is the same mistake as
-    the lock-screen moon in `CLAUDE.md § Product Positioning`, one layer down:
+    the lock-screen moon in `AGENTS.md` (Product Positioning), one layer down:
     a guess rendered with the confidence of an observation.
 
     The note may report what the process DID (emitted UTF-8) and what it cannot

@@ -4,7 +4,7 @@
 [![mcp.market grade](https://mcp.market/badge/fino-wind-vaultbeat-apple-health.svg)](https://mcp.market/server/fino-wind-vaultbeat-apple-health)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/fino-wind/vaultbeat-apple-health)
 
-**Your Apple Health data — sleep stages, cycle, HRV, resting heart rate, workouts, weight, VO₂ max, meals, lifts, notes, symptoms, moods (State of Mind) — readable and writable by your own AI agent (Claude Code, Claude Desktop, Codex, Hermes, OpenClaw, anything that speaks MCP), end-to-end encrypted so that only your machine ever sees plaintext.**
+**Your Apple Health data — sleep stages, cycle, HRV, resting heart rate, workouts, weight, VO₂ max, meals, lifts, notes, symptoms, moods (State of Mind), sexual activity — readable and writable by your own AI agent (Claude Code, Claude Desktop, Codex, Hermes, OpenClaw, anything that speaks MCP), end-to-end encrypted so that only your machine ever sees plaintext.**
 
 The [Vaultbeat](https://vaultbeat.app/?utm_source=ai_agent_pypi) iPhone app reads HealthKit and encrypts every record on the phone. This package is the local server your agent talks to: it downloads the ciphertext, decrypts it on your machine, and serves it over MCP.
 
@@ -18,7 +18,7 @@ The cloud stores ciphertext it cannot read. The key that opens it is generated o
 
 - **The Vaultbeat iOS app**, 1.2.3 or newer, signed in — [App Store](https://apps.apple.com/app/id6759241985?pt=128558141&ct=dev&mt=8)
 - **[uv](https://docs.astral.sh/uv/)** (for `uvx`). The server needs Python 3.11+, and `uvx` downloads a suitable interpreter by itself if your system Python is older.
-- **Vaultbeat Pro for agent access.** Pairing a machine starts a free trial of the AI interface; after that, reads and writes need Pro, bought in the iOS app (Settings → Membership). When access lapses nothing is deleted, and buying Pro resumes this machine without re-pairing.
+- **Vaultbeat Pro for agent access.** Pairing a machine starts a free trial of the AI interface; after that, reads and writes need Pro, bought in the iOS app (Settings → Unlock Vaultbeat Pro). When access lapses, nothing on your iPhone is deleted (cloud copies follow the retention policy in the [Privacy Policy](https://vaultbeat.app/privacy)), and buying Pro resumes this machine without re-pairing.
 
 How much history this server can read is decided by what the app uploads. With Pro, that is your whole history. A trial uploads your whole history on app 1.2.9 and later, and your last 7 days on 1.2.8 and earlier. Without either, app 1.2.8 and earlier upload your last 7 days and app 1.2.9 and later upload nothing. So a short history is usually a plan boundary, not a sync delay — `vaultbeat_doctor` tells the causes apart.
 
@@ -64,6 +64,25 @@ Claude Desktop does not inherit your shell's `PATH`. If it reports that `uvx` ca
 
 Any other MCP client: run `uvx vaultbeat-apple-health@latest serve --transport stdio` as a stdio server. The `@latest` matters — without it `uvx` keeps running whichever version it cached first.
 
+**Windows 11 (Smart App Control / strict Defender):** if Windows blocks the unsigned `vaultbeat-apple-health.exe` stub or `uv`'s standalone Python, install official signed Python 3.11+ from python.org or the Microsoft Store and launch via `--python-preference only-system`:
+
+```bash
+uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli bind
+uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli doctor
+claude mcp add vaultbeat-health -- uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli serve --transport stdio
+```
+
+```json
+{
+  "mcpServers": {
+    "vaultbeat-health": {
+      "command": "uvx",
+      "args": ["--python-preference", "only-system", "--from", "vaultbeat-apple-health@latest", "python", "-m", "vaultbeat_mcp_local.cli", "serve", "--transport", "stdio"]
+    }
+  }
+}
+```
+
 **3. Check it works.** Ask your agent to call `vaultbeat_doctor`, or run:
 
 ```bash
@@ -83,7 +102,7 @@ uvx vaultbeat-apple-health@latest --demo serve --transport stdio   # wire this i
 
 ## MCP tools
 
-32 tools. **Reads return your own data** — the account that paired this machine. Tools marked *partner* also take `partner=true` to read what your partner chose to share with you in their app — sleep, water and weight, and cycle, symptoms, moods and notes only if they turned that on. The two people are never mixed in one result. Every read tool takes `fresh=true` to skip the local cache.
+35 tools. **Reads return your own data** — the account that paired this machine. Tools marked *partner* also take `partner=true` to read what your partner shares with AI in their app (sleep, water, weight and body composition, activity, workouts, resting HR, HRV, VO₂ max, basal energy, mindfulness, plus opt-in cycle and wrist temperature, Apple Health symptoms, moods, intercourse-only sexual activity, and notes, depending on their sharing toggles and iOS app version; call `list_metric_series(partner=true)` or `vaultbeat_doctor` to see what is available). The two people are never mixed in one result. Every read tool takes `fresh=true` to skip the local cache.
 
 **Diagnostics**
 
@@ -97,21 +116,22 @@ uvx vaultbeat-apple-health@latest --demo serve --transport stdio   # wire this i
 | --- | --- |
 | `get_sleep_nights` *partner* | Every night as one compact row: bed and wake time, asleep, deep / REM / core / awake, awakenings, longest unbroken sleep, heart and breathing rate while asleep, naps. A year fits in one call; `since="YYYY-MM-DD"` for a calendar window. |
 | `get_sleep_detail` *partner* | One or two nights in depth: stage intervals with per-stage heart and breathing rate. The newest nights, or any night by date (`since` / `until`). |
-| `get_menstrual_cycle` *partner* | Cycle samples and a next-period prediction. Sensitive. |
+| `get_menstrual_cycle` *partner* | Menstrual flow samples, next-period prediction, and opt-in reproductive tracking (ovulation, pregnancy, and progesterone tests, cervical mucus, intermenstrual bleeding, sexual activity, contraceptives, and basal body temperature). Sensitive. |
 | `get_symptoms` *partner* | Symptoms from Apple Health, and beside them the episodes a person reported (type, severity, onset and end, place, suspected triggers). Sensitive. |
 | `get_state_of_mind` *partner* | Moods — Apple Health's State of Mind: how pleasant each feeling was (valence and Apple's seven regions), Apple's feeling words and life areas, from the Watch, the Health app or other apps, and the ones an AI recorded; per-day count and average. The 100 newest by default, or a `since` / `until` window for older ones. Sensitive. |
+| `get_sexual_activity` *partner* | Sexual activity entries (`intercourse` and `masturbation`) merged with Apple Health cycle `sexualActivity` samples (deduped within ±2 hours), plus protection-rate aggregates. Supports `since`/`until`, `limit` (default 90 when no date window is given), and `activity_type` filter. Partner reads return opt-in `intercourse` entries only — `masturbation` is strictly personal-only and never shared. Sensitive. |
 | `get_notes` *partner* | Free-text notes on days, with who wrote them. Sensitive. |
 | `get_strength_log` | Strength sessions: exercises, sets × reps, volume per session. |
 | `get_food_log` | Meals and items per day, with optional kcal / protein / fat / carbs. The 14 newest days that have a log by default (not a calendar fortnight), or a `since` / `until` window. `compact=true` keeps each day's meals, foods and per-meal / per-day totals and drops the long notes — a month fits in one result. |
-| `get_workouts` | Workouts: type, duration, calories, distance. |
+| `get_workouts` *partner* | Workouts: type, duration, calories, distance. |
 | `get_user_profile` | Sex, age, date of birth and height. Needs Vaultbeat for iOS 1.2.9 or later. |
 
 **Daily numbers and analysis**
 
 | Tool | What it returns |
 | --- | --- |
-| `get_metric` *partner* | Per-day values for one series, several, or all of them: sleep duration, timing and stages, resting HR, HRV, wrist temperature, VO₂ max, weight and body composition, water, steps, active / basal / total energy, exercise and stand minutes, distance, mindfulness. `aggregation` (`avg` / `sum` / `min` / `max` / `latest`) and `granularity` (`day` / `week` / `month` / `weekday`) are computed server-side; `since` / `until` for a calendar window. Today on an accruing series is marked partial and kept out of aggregates. |
-| `get_intraday` | Samples within a day, for HRV: one row per hour that has samples (`granularity="hourly"`) or one per sample (`"raw"`). About 8–14 rows a day; `limit` counts rows. |
+| `get_metric` *partner* | Per-day values for one series, several, or all of them: sleep duration, timing and stages, resting HR, walking HR, 1-min HR recovery, HRV, wrist / body / basal body temperature, SpO₂, sleeping breathing disturbances, VO₂ max, weight and body composition, water, steps, flights climbed, time in daylight, active / basal / total energy, exercise and stand minutes, distance, walking gait & steadiness, environmental & headphone audio exposure, mindfulness. `aggregation` (`avg` / `sum` / `min` / `max` / `latest`) and `granularity` (`day` / `week` / `month` / `weekday`) are computed server-side; `since` / `until` for a calendar window. Today on an accruing series is marked partial and kept out of aggregates. |
+| `get_intraday` *partner* | Samples within a day, for HRV: one row per hour that has samples (`granularity="hourly"`) or one per sample (`"raw"`). About 8–14 rows a day; `limit` counts rows. |
 | `list_metric_series` *partner* | Every series name the tools above and below accept, with its unit and how much data backs it. |
 | `get_metric_trend` *partner* | Least-squares slope, endpoints, mean / median / min / max. |
 | `compare_metric_periods` *partner* | The newest N days against the N before them, or two named windows. |
@@ -132,6 +152,8 @@ The analysis tools return numbers only — no scores, grades or verdicts — and
 | `update_symptom` / `delete_symptom` | Change a reported symptom (usually its end time), or erase one logged by mistake. |
 | `log_state_of_mind` | Record how the person says they feel, in Apple Health's State of Mind vocabulary (valence, feeling words, life areas). Their iPhone writes it into Apple Health only if they turned on "Allow AI to update Apple Health" (iOS app 1.3.0 or later). |
 | `delete_state_of_mind` | Erase a mood an AI recorded by mistake; the iPhone also removes the copy it wrote into Apple Health. |
+| `log_sexual_activity` | Record a sexual activity entry (`intercourse` or `masturbation`) with optional protection metadata, duration and notes. Your iPhone syncs `intercourse` entries into Apple Health only when "Allow AI to update Apple Health" is turned on in the MCP tab (iOS app 1.3.2 or later); `masturbation` stays strictly in Vaultbeat E2EE only. |
+| `delete_sexual_activity` | Erase a sexual activity entry an AI recorded by mistake; the iPhone also removes any matching sample it wrote into Apple Health on next sync. |
 
 `log_note` and `log_note_append` take `partner=true` to record a note *about* your partner. It stays in your own account, is never sent to them, and is kept apart from your own notes.
 
@@ -145,11 +167,19 @@ The analysis tools return numbers only — no scores, grades or verdicts — and
 
 The server also serves eight prompts over `prompts/list` — `daily_brief`, `sleep_review`, `energy_balance`, `training_block_review`, `cycle_aware_read`, `partner_check_in`, `log_from_conversation` and `why_is_this_empty`. Each names the tools to call and carries the same two rules: say what the data covers before concluding, and treat an empty result as something to explain (it has several possible causes), never as a zero. Every argument is optional.
 
+## Example workflows
+
+See [built-with-vaultbeat](https://github.com/Fino-wind/built-with-vaultbeat) (also browsable at [vaultbeat.app/showcase](https://vaultbeat.app/showcase)) for open-source, zero-dependency synthetic dry-run workflows built on Vaultbeat MCP:
+
+- **Nightly dream logger** — extracts symptoms, moods, strength sessions, meals, and daily notes from local agent logs with idempotent diffing.
+- **Receipt-to-protein** — parses dining entries from a local CSV ledger into `log_food_batch` and checks training-day protein targets.
+- **Partner cycle-aware context** — decrypts opt-in partner cycle, sleep, and HRV summaries locally with coverage checks.
+
 ## Privacy and security
 
 - **Decryption happens only on this machine.** The cloud holds ciphertext and per-recipient wrapped keys; the private key that opens them is generated here when you pair.
 - **Health data leaves this package only through MCP.** The command-line subcommands pair a machine, report on that pairing and start the server; none of them prints health data.
-- **Sensitive categories.** Your cycle and the symptoms Apple Health records reach this server only after you turn them on, per category, in the iOS app — they are off by default. Your notes, your moods (State of Mind, from Apple Health and from `log_state_of_mind`) and the symptoms you report yourself (in the app, or through `log_symptom`) are always readable by your own agent. None of these reaches your partner's agent unless you turn on sharing it with them.
+- **Sensitive categories.** Your cycle and the symptoms Apple Health records reach your own AI agent only after you turn them on, per category, in the iOS app — they are off by default. Your notes, your moods (State of Mind, from Apple Health and from `log_state_of_mind`), your sexual activity entries (`log_sexual_activity`), and the symptoms you report yourself (in the app, or through `log_symptom`) are readable by your own agent. For partner sharing: cycle (with wrist temperature), Apple Health symptoms, moods, opt-in intercourse (`Share intercourse with partner`), and app-authored notes each have separate partner-AI opt-in toggles; `masturbation` entries, self-reported symptoms, and AI-authored notes are strictly personal-only and are never shared with a partner or their agent (and `masturbation` is never written to Apple Health).
 - **Unpair at any time** from the app's MCP tab; the machine can then decrypt nothing new.
 - Tool results never contain the private key or the server token.
 
@@ -182,7 +212,7 @@ paired to. Tool arguments, results and health data are never sent. Set `VAULTBEA
 
 **The QR code looks wrong** (mojibake or uneven rows — usually Windows with a non-UTF-8 code page). The pairing is still waiting, so do not re-run `bind`: that replaces the code on screen. Instead render the JSON payload printed just above the code as an image (`qrencode -o pair.png '<payload>'`), send it to your phone and use **import from Photos** in the app's scanner; or run `chcp 65001` in a fresh terminal; or use `bind --no-qr` for the payload as text.
 
-**Reads fail with an access message.** The trial or Pro membership has lapsed. Nothing has been deleted; buying Pro in the iOS app (Settings → Membership) resumes this machine without re-pairing.
+**Reads fail with an access message.** The trial or Pro membership has lapsed. Nothing on your iPhone has been deleted (cloud copies follow the retention policy in the [Privacy Policy](https://vaultbeat.app/privacy)); buying Pro in the iOS app (Settings → Unlock Vaultbeat Pro) resumes this machine without re-pairing.
 
 ## HTTP transport
 
@@ -222,6 +252,10 @@ prompts, sync not showing up on the phone).
 [Open an issue](https://github.com/Fino-wind/vaultbeat-apple-health/issues/new/choose)
 and pick the template that fits. Questions and ideas can go in
 [Discussions](https://github.com/Fino-wind/vaultbeat-apple-health/discussions).
+
+For FAQ or private support (billing, account issues, or anything you'd rather not
+post publicly), see [vaultbeat.app/support](https://vaultbeat.app/support) or email
+[support@vaultbeat.app](mailto:support@vaultbeat.app).
 
 This is a public repo: never paste health data, pairing codes or account details.
 

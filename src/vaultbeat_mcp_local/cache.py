@@ -1,13 +1,22 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import math
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from vaultbeat_mcp_local.store import write_secret_file
+
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    _fcntl = None
 
 _LOG = logging.getLogger("vaultbeat_mcp_local.cache")
 
@@ -20,6 +29,40 @@ TTL_ENV = "VAULTBEAT_MCP_CACHE_TTL"
 # Pre-rename env var, honored as a fallback so existing setups keep working.
 _LEGACY_TTL_ENV = "TETHER_MCP_CACHE_TTL"
 
+# Maximum age of a frozen undecryptable blob entry before re-fetching and
+# re-reporting it. Strictly shorter than Postgres `gc-mcp-undecryptable-blobs`
+# (7 days) so self-healing repair tickets survive ticket GC and iOS upgrades
+# while still eliminating per-sync refetch storms.
+UNDECRYPTABLE_RETRY_TTL_SECONDS = 48 * 3600.0
+_CLOCK_SKEW_TOLERANCE_SECONDS = 300.0
+
+
+def parse_valid_xmin(raw: Any) -> str | None:
+    """Return a canonical decimal xmin string, or None for null/non-digit values."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return str(raw) if raw >= 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        return text if text.isdigit() else None
+    return None
+
+
+def is_undecryptable_entry_fresh(
+    blob_id: str,
+    reported_at: dict[str, float],
+    *,
+    now: float,
+    ttl_seconds: float = UNDECRYPTABLE_RETRY_TTL_SECONDS,
+) -> bool:
+    """True while a frozen undecryptable entry is still inside its retry TTL."""
+    ts = reported_at.get(blob_id)
+    if ts is None or not math.isfinite(ts):
+        return False
+    age = now - ts
+    return -_CLOCK_SKEW_TOLERANCE_SECONDS <= age < ttl_seconds
+
 
 def _ttl_from_env(default: float) -> float:
     raw = os.getenv(TTL_ENV, "").strip() or os.getenv(_LEGACY_TTL_ENV, "").strip()
@@ -30,6 +73,24 @@ def _ttl_from_env(default: float) -> float:
     except ValueError:
         _LOG.warning("Ignoring non-numeric %s=%r", TTL_ENV, raw)
         return default
+
+
+class PersistedCacheState(NamedTuple):
+    """Full on-disk snapshot for catalog/incremental sync.
+
+    Tuple layout preserves backward-compatible positional indexing
+    (`records`, `errors`, `digest`, `blob_xmins`) while carrying known
+    undecryptable versions and the local identity fingerprint.
+    """
+
+    records: list[dict[str, Any]]
+    errors: list[str]
+    digest: dict[str, Any] | None
+    blob_xmins: dict[str, str]
+    undecryptable_xmins: dict[str, str]
+    undecryptable_errors: dict[str, str]
+    identity_fingerprint: str | None
+    undecryptable_reported_at: dict[str, float]
 
 
 class LocalRecordCache:
@@ -70,8 +131,7 @@ class LocalRecordCache:
         They hold decrypted health plaintext. `write_secret_file` unlinks its
         temp only on a Python exception, so a SIGKILL, a client restarting the
         server mid-write or a crash orphans it, and nothing else ever looked at
-        them (audit 2026-09-06 `orphaned-plaintext-cache-tmp-files`; one was
-        sitting on the owner's machine, 346 KB of activity, from 2026-08-26).
+        them (`orphaned-plaintext-cache-tmp-files`).
         """
 
         try:
@@ -90,8 +150,8 @@ class LocalRecordCache:
         """Delete `records-all.json` once its TTL has run out.
 
         It is every kind's decrypted plaintext in one file. Up to 0.8.x the
-        doctor fetched the unfiltered set on every run, so most installs hold
-        one (20 MB on the owner's machine); from 0.9.0 nothing but a digest-less
+        doctor fetched the unfiltered set on every run, so older installs hold
+        one; from 0.9.0 nothing but a digest-less
         fallback writes it, and a per-kind read never opens it — so the copy an
         upgrade leaves behind would sit there for good (review R8 on #9). Past
         its TTL it is only ever a miss, so deleting it loses nothing that a
@@ -101,14 +161,65 @@ class LocalRecordCache:
 
         path = self._path(None)
         try:
-            age = time.time() - path.stat().st_mtime
+            st = path.stat()
         except OSError:
             return
-        if not self.enabled or age > self.ttl_seconds:
+        if not self.enabled or self._is_snapshot_stale(None, path, st):
             try:
-                path.unlink()
+                with self._kind_lock(None):
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        return
+                    if not self.enabled or self._is_snapshot_stale(None, path, st):
+                        try:
+                            path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as error:
+                            _LOG.warning(
+                                "Could not remove stale %s (%s)", path.name, type(error).__name__
+                            )
+                        try:
+                            self._fresh_path(None).unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError:
+                            pass
             except OSError as error:
-                _LOG.warning("Could not remove stale %s (%s)", path.name, type(error).__name__)
+                _LOG.warning("Could not lock stale sweep for %s (%s)", path.name, type(error).__name__)
+
+    def _is_snapshot_stale(self, metric_type: str | None, path: Path, st: os.stat_result) -> bool:
+        """True when `path` is past TTL, accounting for a matching `.fresh` sidecar."""
+        now = time.time()
+        stamp = self._read_fresh_stamp(metric_type)
+        if stamp is not None and self._stamp_matches_file(stamp, path):
+            stamp_fetched = stamp.get("fetched_at")
+            if stamp.get("expired_at") is not None or stamp_fetched == 0:
+                return True
+            if isinstance(stamp_fetched, (int, float)) and not isinstance(stamp_fetched, bool):
+                effective_ts = max(st.st_mtime, float(stamp_fetched))
+                return (now - effective_ts) > self.ttl_seconds
+        return (now - st.st_mtime) > self.ttl_seconds
+
+    @contextlib.contextmanager
+    def _kind_lock(self, metric_type: str | None) -> Iterator[None]:
+        """Serialize `save`, `touch_fresh`, and `expire` per kind across processes."""
+        if _fcntl is None:
+            yield
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.directory, 0o700)
+        lock_path = self.directory / f".records-{metric_type or 'all'}.lock"
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                _fcntl.flock(fd, _fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     @property
     def enabled(self) -> bool:
@@ -117,8 +228,60 @@ class LocalRecordCache:
     def _path(self, metric_type: str | None) -> Path:
         return self.directory / f"records-{metric_type or 'all'}.json"
 
+    def _fresh_path(self, metric_type: str | None) -> Path:
+        return self.directory / f"records-{metric_type or 'all'}.fresh"
+
+    def _read_fresh_stamp(self, metric_type: str | None) -> dict[str, Any] | None:
+        fresh_path = self._fresh_path(metric_type)
+        try:
+            raw = json.loads(fresh_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, json.JSONDecodeError):
+            return None
+        return raw if isinstance(raw, dict) else None
+
+    def _newest_start_barrier(self, metric_type: str | None) -> float | None:
+        """Newest `started_at` (or `expired_at`) across the JSON file and sidecar."""
+        barrier: float | None = None
+        path = self._path(metric_type)
+        try:
+            barrier = path.stat().st_mtime
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            _LOG.warning("Cache stat failed (%s); continuing", type(error).__name__)
+
+        stamp = self._read_fresh_stamp(metric_type)
+        if stamp is not None:
+            for key in ("started_at", "expired_at"):
+                val = stamp.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    candidate = float(val)
+                    if barrier is None or candidate > barrier:
+                        barrier = candidate
+        return barrier
+
+    def _stamp_matches_file(self, stamp: dict[str, Any], path: Path) -> bool:
+        """Confirm the sidecar still describes this exact `records-*.json` snapshot."""
+        expected_mtime_ns = stamp.get("json_mtime_ns")
+        expected_size = stamp.get("json_size")
+        if expected_mtime_ns is None and expected_size is None:
+            return True
+        try:
+            st = path.stat()
+        except OSError:
+            return False
+        if expected_mtime_ns is not None and st.st_mtime_ns != expected_mtime_ns:
+            return False
+        return expected_size is None or st.st_size == expected_size
+
     def load(
-        self, *, server_id: str, metric_type: str | None
+        self,
+        *,
+        server_id: str,
+        metric_type: str | None,
+        identity_fingerprint: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]] | None:
         """Cached (records, errors), or None on miss/stale/mismatch/disabled.
 
@@ -129,6 +292,23 @@ class LocalRecordCache:
         if not self.enabled:
             return None
         path = self._path(metric_type)
+        fresh_override: float | None = None
+        stamp = self._read_fresh_stamp(metric_type)
+        if stamp is not None:
+            stamp_fetched = stamp.get("fetched_at")
+            if stamp.get("expired_at") is not None or stamp_fetched == 0:
+                if self._stamp_matches_file(stamp, path):
+                    return None
+            elif (
+                stamp.get("server_id") == server_id
+                and isinstance(stamp_fetched, (int, float))
+                and not isinstance(stamp_fetched, bool)
+                and self._stamp_matches_file(stamp, path)
+            ):
+                if (time.time() - float(stamp_fetched)) > self.ttl_seconds:
+                    return None
+                fresh_override = float(stamp_fetched)
+
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -139,11 +319,43 @@ class LocalRecordCache:
 
         if not isinstance(raw, dict) or raw.get("server_id") != server_id:
             return None
-        fetched_at = raw.get("fetched_at")
-        if not isinstance(fetched_at, (int, float)):
+        stored_fp = raw.get("identity_fingerprint")
+        if (
+            identity_fingerprint is not None
+            and isinstance(stored_fp, str)
+            and stored_fp
+            and stored_fp != identity_fingerprint
+        ):
             return None
-        if (time.time() - float(fetched_at)) > self.ttl_seconds:
+        fetched_at = fresh_override if fresh_override is not None else raw.get("fetched_at")
+        if not isinstance(fetched_at, (int, float)) or isinstance(fetched_at, bool):
             return None
+        now = time.time()
+        if (now - float(fetched_at)) > self.ttl_seconds:
+            return None
+        # Even under an unusually long cache TTL, force a catalog check once any
+        # frozen undecryptable entry outlives its 48h re-report window (strictly
+        # shorter than Postgres 7-day ticket GC) or lacks a matching error line.
+        raw_undec_xmins = raw.get("undecryptable_xmins")
+        if isinstance(raw_undec_xmins, dict) and raw_undec_xmins:
+            raw_undec_errors = raw.get("undecryptable_errors")
+            undec_errors_map = raw_undec_errors if isinstance(raw_undec_errors, dict) else {}
+            raw_rep = raw.get("undecryptable_reported_at")
+            reported_at_map: dict[str, float] = (
+                {
+                    str(k): float(v)
+                    for k, v in raw_rep.items()
+                    if k and isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                if isinstance(raw_rep, dict)
+                else {}
+            )
+            for bid in raw_undec_xmins:
+                bid_str = str(bid)
+                if bid_str not in undec_errors_map or not is_undecryptable_entry_fresh(
+                    bid_str, reported_at_map, now=now
+                ):
+                    return None
         records = raw.get("records")
         if not isinstance(records, list):
             return None
@@ -157,7 +369,7 @@ class LocalRecordCache:
 
     def load_persisted(
         self, *, server_id: str, metric_type: str | None
-    ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any] | None, dict[str, str]] | None:
+    ) -> PersistedCacheState | None:
         """Same file as `load`, but WITHOUT the TTL check.
 
         The two exist because they answer different questions:
@@ -169,10 +381,10 @@ class LocalRecordCache:
                     age is irrelevant: a year-old cache whose digest still
                     matches is exactly as correct as a one-second-old one.
 
-        Returns `(records, errors, digest, blob_xmins)`. A file written before
-        this feature has no digest and reads as `(records, errors, None, {})` —
-        the caller treats a missing digest as "cannot verify", which costs one
-        full fetch and then self-heals.
+        Returns a `PersistedCacheState` (`records`, `errors`, `digest`,
+        `blob_xmins`, `undecryptable_xmins`, `undecryptable_errors`,
+        `identity_fingerprint`). Older files written before these fields exist
+        safely default to `None` / `{}` so upgrades remain backward-compatible.
 
         Disabled (TTL=0) reads as a miss like everything else: that setting means
         "keep nothing on disk", so there is by definition nothing to reuse.
@@ -203,11 +415,38 @@ class LocalRecordCache:
         blob_xmins: dict[str, str] = {}
         if isinstance(xmins_raw, dict):
             blob_xmins = {str(k): str(v) for k, v in xmins_raw.items()}
-        return (
-            [row for row in records if isinstance(row, dict)],
-            [str(item) for item in errors],
-            digest,
-            blob_xmins,
+        undec_raw = raw.get("undecryptable_xmins")
+        undecryptable_xmins: dict[str, str] = {}
+        if isinstance(undec_raw, dict):
+            for k, v in undec_raw.items():
+                valid = parse_valid_xmin(v)
+                if k and valid is not None:
+                    undecryptable_xmins[str(k)] = valid
+        undec_err_raw = raw.get("undecryptable_errors")
+        undecryptable_errors: dict[str, str] = {}
+        if isinstance(undec_err_raw, dict):
+            undecryptable_errors = {
+                str(k): str(v) for k, v in undec_err_raw.items() if k and isinstance(v, str)
+            }
+        undec_rep_raw = raw.get("undecryptable_reported_at")
+        undecryptable_reported_at: dict[str, float] = {}
+        if isinstance(undec_rep_raw, dict):
+            for k, v in undec_rep_raw.items():
+                if k and isinstance(v, (int, float)) and not isinstance(v, bool):
+                    ts = float(v)
+                    if math.isfinite(ts):
+                        undecryptable_reported_at[str(k)] = ts
+        fp_raw = raw.get("identity_fingerprint")
+        identity_fingerprint = fp_raw if isinstance(fp_raw, str) and fp_raw else None
+        return PersistedCacheState(
+            records=[row for row in records if isinstance(row, dict)],
+            errors=[str(item) for item in errors],
+            digest=digest,
+            blob_xmins=blob_xmins,
+            undecryptable_xmins=undecryptable_xmins,
+            undecryptable_errors=undecryptable_errors,
+            identity_fingerprint=identity_fingerprint,
+            undecryptable_reported_at=undecryptable_reported_at,
         )
 
     def save(
@@ -219,6 +458,10 @@ class LocalRecordCache:
         errors: list[str] | None = None,
         digest: dict[str, Any] | None = None,
         blob_xmins: dict[str, str] | None = None,
+        undecryptable_xmins: dict[str, str] | None = None,
+        undecryptable_errors: dict[str, str] | None = None,
+        undecryptable_reported_at: dict[str, float] | None = None,
+        identity_fingerprint: str | None = None,
         started_at: float | None = None,
     ) -> None:
         """Persist a FULL (never limit-truncated) result set; best-effort.
@@ -248,16 +491,7 @@ class LocalRecordCache:
         if not self.enabled:
             return
         path = self._path(metric_type)
-        if started_at is not None:
-            try:
-                if path.stat().st_mtime > started_at:
-                    _LOG.debug("Cache save skipped for %s: a newer fetch already wrote it", path.name)
-                    return
-            except FileNotFoundError:
-                pass
-            except OSError as error:
-                _LOG.warning("Cache stat failed (%s); saving anyway", type(error).__name__)
-        payload = {
+        payload: dict[str, Any] = {
             "server_id": server_id,
             "metric_type": metric_type,
             "fetched_at": time.time(),
@@ -265,46 +499,134 @@ class LocalRecordCache:
             "errors": errors or [],
             "digest": digest,
             "blob_xmins": blob_xmins or {},
+            "undecryptable_xmins": undecryptable_xmins or {},
+            "undecryptable_errors": undecryptable_errors or {},
+            "undecryptable_reported_at": undecryptable_reported_at or {},
         }
+        if identity_fingerprint is not None:
+            payload["identity_fingerprint"] = identity_fingerprint
+        serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
         try:
-            write_secret_file(
-                path,
-                json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n",
-                harden_parent=True,
-            )
-            if started_at is not None:
-                os.utime(path, (started_at, started_at))
+            with self._kind_lock(metric_type):
+                if started_at is not None:
+                    barrier = self._newest_start_barrier(metric_type)
+                    if barrier is not None and barrier > started_at:
+                        _LOG.debug(
+                            "Cache save skipped for %s: a newer fetch already wrote it", path.name
+                        )
+                        return
+                write_secret_file(
+                    path,
+                    serialized,
+                    harden_parent=True,
+                    mtime=started_at,
+                )
+                stamp = self._read_fresh_stamp(metric_type)
+                stamp_newer = False
+                if started_at is not None and stamp is not None:
+                    for key in ("started_at", "expired_at"):
+                        val = stamp.get(key)
+                        if (
+                            isinstance(val, (int, float))
+                            and not isinstance(val, bool)
+                            and float(val) > started_at
+                        ):
+                            stamp_newer = True
+                            break
+                if not stamp_newer:
+                    try:
+                        self._fresh_path(metric_type).unlink()
+                    except FileNotFoundError:
+                        pass
         except OSError as error:
             _LOG.warning("Cache write failed (%s); continuing uncached", type(error).__name__)
 
-    def expire(self, metric_type: str | None) -> None:
-        """Make a kind's cache stale without discarding it (review V6).
+    def touch_fresh(
+        self,
+        *,
+        server_id: str,
+        metric_type: str | None,
+        started_at: float | None = None,
+    ) -> bool:
+        """Refresh TTL freshness via a tiny sidecar without rewriting the main JSON.
 
-        Called the moment a write is committed. The TTL path (`load`) then
-        misses and the next read goes to the cloud; the digest path
-        (`load_persisted`) keeps its rows and versions, so that read still
-        fetches only what changed. Before this, a write whose re-read failed
-        left the pre-write snapshot to answer plain reads for the whole TTL.
+        Preserves `records-<kind>.json`'s `st_mtime` (used as `started_at` across
+        processes) and enforces the same newest-start barrier against concurrent
+        fetches and committed writes (`expire()`).
         """
         if not self.enabled:
-            return
+            return False
         path = self._path(metric_type)
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+            with self._kind_lock(metric_type):
+                try:
+                    st = path.stat()
+                except OSError:
+                    return False
+                if started_at is not None:
+                    barrier = self._newest_start_barrier(metric_type)
+                    if barrier is not None and barrier > started_at:
+                        _LOG.debug(
+                            "Cache touch_fresh skipped for %s: a newer fetch/expire won", path.name
+                        )
+                        return False
+                stamp: dict[str, Any] = {
+                    "server_id": server_id,
+                    "fetched_at": time.time(),
+                    "json_mtime_ns": st.st_mtime_ns,
+                    "json_size": st.st_size,
+                }
+                if started_at is not None:
+                    stamp["started_at"] = started_at
+                write_secret_file(
+                    self._fresh_path(metric_type),
+                    json.dumps(stamp, separators=(",", ":"), sort_keys=True) + "\n",
+                    harden_parent=True,
+                )
+                return True
+        except OSError as error:
+            _LOG.warning("Cache freshness stamp write failed (%s)", type(error).__name__)
+            return False
+
+    def expire(self, metric_type: str | None) -> None:
+        """Make a kind's cache stale without discarding or rewriting its main JSON (review V6).
+
+        Called the moment a write is committed. Writes a tiny sidecar tombstone
+        with `fetched_at: 0` and `expired_at: now` so `load()` misses immediately
+        and any pre-write fetch (`started_at < expired_at`) cannot resurrect the
+        stale snapshot, while `load_persisted()` keeps its rows and versions intact.
+
+        When TTL=0 (`not self.enabled`), writes nothing if no snapshot exists on
+        disk, but STILL invalidates an existing `records-<kind>.json` created by
+        another process with TTL>0 so writes never stay invisible across processes.
+        """
+        path = self._path(metric_type)
+        if not self.enabled and not path.exists():
             return
-        except (OSError, json.JSONDecodeError) as error:
-            _LOG.warning("Cache expire could not read %s (%s); removing it", path.name, type(error).__name__)
-            try:
-                path.unlink()
-            except OSError:
-                _LOG.warning("Cache expire could not remove %s", path.name)
-            return
-        if not isinstance(raw, dict):
-            return
-        raw["fetched_at"] = 0
         try:
-            write_secret_file(path, json.dumps(raw, separators=(",", ":"), sort_keys=True) + "\n", harden_parent=True)
+            with self._kind_lock(metric_type):
+                if not self.enabled and not path.exists():
+                    return
+                tombstone: dict[str, Any] = {
+                    "fetched_at": 0,
+                    "expired_at": time.time(),
+                }
+                try:
+                    st = path.stat()
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    _LOG.warning(
+                        "Cache expire could not stat %s (%s)", path.name, type(error).__name__
+                    )
+                else:
+                    tombstone["json_mtime_ns"] = st.st_mtime_ns
+                    tombstone["json_size"] = st.st_size
+                write_secret_file(
+                    self._fresh_path(metric_type),
+                    json.dumps(tombstone, separators=(",", ":"), sort_keys=True) + "\n",
+                    harden_parent=True,
+                )
         except OSError as error:
             _LOG.warning("Cache expire failed (%s)", type(error).__name__)
 

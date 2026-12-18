@@ -86,32 +86,34 @@ from vaultbeat_mcp_local.store import ConfigError, ConfigStore
 #: contract stays observable in demo mode), so `sets: []` raises a genuine
 #: ValueError and the call never reaches the refusal this file is testing.
 _ARGS: dict[str, dict[str, Any]] = {
-    "log_food_entry": {"date": "2026-08-20", "meals": [{"items": [{"food": "香蕉"}]}]},
-    "log_food_append": {"date": "2026-08-20", "meals": [{"items": [{"food": "香蕉"}]}]},
+    "log_food_entry": {"date": "2026-08-20", "meals": [{"items": [{"food": "banana"}]}]},
+    "log_food_append": {"date": "2026-08-20", "meals": [{"items": [{"food": "banana"}]}]},
     "log_food_batch": {
         "entries": [
-            {"date": "2026-08-20", "meals": [{"items": [{"food": "香蕉"}]}]},
-            {"date": "2026-08-21", "meals": [{"items": [{"food": "米饭"}]}]},
+            {"date": "2026-08-20", "meals": [{"items": [{"food": "banana"}]}]},
+            {"date": "2026-08-21", "meals": [{"items": [{"food": "rice"}]}]},
         ]
     },
-    "update_food_item": {"date": "2026-08-20", "meal": "lunch", "item": "香蕉", "kcal": 0},
-    "delete_food_item": {"date": "2026-08-20", "meal": "lunch", "item": "香蕉"},
+    "update_food_item": {"date": "2026-08-20", "meal": "lunch", "item": "banana", "kcal": 0},
+    "delete_food_item": {"date": "2026-08-20", "meal": "lunch", "item": "banana"},
     "log_strength_entry": {
         "date": "2026-08-20",
-        "exercises": [{"name": "卧推", "sets": [{"weightKg": 30, "reps": 8}]}],
+        "exercises": [{"name": "Bench Press", "sets": [{"weightKg": 30, "reps": 8}]}],
     },
     "log_strength_append": {
         "date": "2026-08-20",
-        "exercises": [{"name": "卧推", "sets": [{"weightKg": 30, "reps": 8}]}],
+        "exercises": [{"name": "Bench Press", "sets": [{"weightKg": 30, "reps": 8}]}],
     },
-    "log_note": {"text": "恶心"},
-    "log_note_append": {"text": "恶心"},
+    "log_note": {"text": "nausea"},
+    "log_note_append": {"text": "nausea"},
     "log_weight_entry": {"weight_kg": 72.5},
     "log_symptom": {"symptom_type": "headache"},
     "update_symptom": {"entry_id": "symptom-00000000000000000000000000000000", "severity": "mild"},
     "delete_symptom": {"entry_id": "symptom-00000000000000000000000000000000"},
     "log_state_of_mind": {"valence": -0.4, "labels": ["drained"]},
     "delete_state_of_mind": {"entry_id": "state_of_mind-00000000000000000000000000000000"},
+    "log_sexual_activity": {"activity_type": "intercourse", "protection_used": True},
+    "delete_sexual_activity": {"entry_id": "sexual_activity-00000000000000000000000000000000"},
     # READ tools with a required argument. The analysis trio takes a `series`
     # on purpose (no sensible default quantity to trend, and a default would let
     # a typo silently return a different metric), so every sweep below has to
@@ -154,6 +156,8 @@ _WRITE_TOOLS: dict[str, str] = {
     "delete_symptom": "delete_symptom",
     "log_state_of_mind": "log_state_of_mind",
     "delete_state_of_mind": "delete_state_of_mind",
+    "log_sexual_activity": "log_sexual_activity",
+    "delete_sexual_activity": "delete_sexual_activity",
 }
 
 #: The synthetic-data sentence travels under ONE key everywhere: `demo_warning`.
@@ -262,6 +266,10 @@ class _RecordingCloud:
 
     async def write_note_blob(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         self._record_write("write_note_blob")
+        return {}
+
+    async def write_sexual_activity_blob(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self._record_write("write_sexual_activity_blob")
         return {}
 
     async def report_decrypt_failures(self, *args: Any, **kwargs: Any) -> None:

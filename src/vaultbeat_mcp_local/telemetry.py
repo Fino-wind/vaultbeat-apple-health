@@ -1,14 +1,14 @@
-"""Usage telemetry for the MCP server → PostHog (owner, 2026-09-23: 「加posthog」).
+"""Usage telemetry for the MCP server → PostHog.
 
 WHY IT EXISTS. Until this module the only observable trace of an agent using
 Vaultbeat was an edge-function log line per sync: which account pulled data,
 never which tool, from which client, or whether it failed. The one question
 the business turns on — "do paying users actually use the MCP, and where does
-it break for them" — had no data at all (the owner's standing rule: a failure the user
-can see must have a PostHog event).
+it break for them" — had no data at all (any user-visible failure must emit
+a telemetry event).
 
-WHAT IT MAY SEND — the same red line as the app (`docs/code-map.md`
-§ 埋点隐私红线), restated because this code runs on the user's own machine:
+WHAT IT MAY SEND — the same telemetry privacy red line as the iOS app,
+restated because this code runs on the user's own machine:
 
   ✅ tool name · ok / error · error CLASS name · our own short error codes
      (`mixed_owners`, `invalid_aggregation` — constants we wrote, never text)
@@ -37,6 +37,7 @@ stray byte there corrupts the session.
 from __future__ import annotations
 
 import atexit
+import contextvars
 import os
 import platform
 import queue
@@ -54,13 +55,33 @@ from vaultbeat_mcp_local import __version__
 #: compiled into the iOS app. `phc_` keys are write-only ingestion keys that
 #: ship in every client by design; this is not a secret.
 POSTHOG_KEY = "phc_rhMivZUSTSmK6XEsJz3CF8MHuCsp6RfhoB5TzM7jjRSG"
-#: EU region, same as the app (GDPR; the owner's own EU plans).
+#: EU region, matching the iOS app (GDPR compliance).
 POSTHOG_BATCH_URL = "https://eu.i.posthog.com/batch/"
 
 OPT_OUT_ENV = "VAULTBEAT_TELEMETRY"
 _FALSY = {"0", "false", "off", "no"}
 _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,48}$")
+_ERROR_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_CAMEL_BOUNDARY_1 = re.compile(r"(.)([A-Z][a-z]+)")
+_CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
 _QUEUE_MAX = 500
+
+# Per-call mutable slot bridging tool wrappers (including sync tools run via
+# `anyio.to_thread.run_sync`, which shares the copied ContextVar binding to the
+# same dict instance) back to `PostHogMiddleware` before MCP SDK 2.x converts
+# exceptions into opaque `isError=True` results without `structuredContent`.
+_TOOL_ERROR_SLOT: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "vaultbeat_mcp_tool_error_slot",
+    default=None,
+)
+
+# Known exception subclasses whose constructors omit a `.code` attribute.
+_EXCEPTION_ERROR_CODES: dict[str, str] = {
+    "VaultbeatTrialExpiredError": "trial_expired",
+    "VaultbeatBlobOwnerConflictError": "blob_owner_conflict",
+    "VaultbeatRecordNotAgentWritableError": "envelope_recipients_not_coverable",
+    "VaultbeatUnsupportedMetricError": "unsupported_metric",
+}
 
 
 def telemetry_opt_out_reason() -> str | None:
@@ -286,8 +307,66 @@ def _client_properties(ctx: Any) -> dict[str, Any]:
     return props
 
 
-def _outcome(result: Any) -> dict[str, Any]:
-    """ok / error for a tool result, with OUR error code when there is one."""
+def _camel_to_snake_code(name: str) -> str:
+    """Convert a Python exception class name to a safe identifier error_code."""
+    step1 = _CAMEL_BOUNDARY_1.sub(r"\1_\2", name)
+    snake = _CAMEL_BOUNDARY_2.sub(r"\1_\2", step1).lower()
+    snake = re.sub(r"[^a-z0-9_]+", "_", snake).strip("_")[:49]
+    return snake if _ERROR_CODE.match(snake) else "unexpected_error"
+
+
+def classify_exception_for_telemetry(error: BaseException) -> dict[str, str]:
+    """Derive safe, non-PII `error_code` and `error_type` from an exception.
+
+    Never reads exception messages, args, tracebacks, or user inputs — only the
+    exception's class name and vetted structured attributes (`.code` / `.status_code`).
+    """
+    class_name = type(error).__name__
+    safe_type = class_name if _ERROR_TYPE.match(class_name) else "Exception"
+
+    code_attr = getattr(error, "code", None)
+    status_attr = getattr(error, "status_code", None)
+    if isinstance(code_attr, str) and _ERROR_CODE.match(code_attr):
+        error_code = code_attr
+    elif class_name in _EXCEPTION_ERROR_CODES:
+        error_code = _EXCEPTION_ERROR_CODES[class_name]
+    elif isinstance(status_attr, int) and not isinstance(status_attr, bool) and 100 <= status_attr <= 599:
+        error_code = f"http_{status_attr}"
+    else:
+        error_code = _camel_to_snake_code(class_name)
+
+    return {"error_code": error_code, "error_type": safe_type}
+
+
+def record_tool_error(error: BaseException) -> None:
+    """Attach safe exception telemetry to the current MCP tool call, if active."""
+    slot = _TOOL_ERROR_SLOT.get()
+    if slot is None:
+        return
+    slot.clear()
+    slot.update(classify_exception_for_telemetry(error))
+
+
+def _fallback_error_code_from_result(result: Any) -> str:
+    """Classify an SDK-generated `isError=True` result without echoing its text."""
+    content = getattr(result, "content", None)
+    if isinstance(result, dict):
+        content = result.get("content", content)
+    text = ""
+    if isinstance(content, list) and content:
+        first = content[0]
+        raw_text = first.get("text") if isinstance(first, dict) else getattr(first, "text", None)
+        if isinstance(raw_text, str):
+            text = raw_text
+    if text.startswith("Unknown tool:"):
+        return "unknown_tool"
+    if "validation error for " in text:
+        return "invalid_arguments"
+    return "unexpected_tool_error"
+
+
+def _outcome(result: Any, *, recorded_error: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """ok / error for a tool result, with OUR safe error code when there is one."""
 
     is_error = getattr(result, "is_error", None)
     structured = getattr(result, "structured_content", None)
@@ -308,6 +387,16 @@ def _outcome(result: Any) -> dict[str, Any]:
         read_back = structured.get("read_back")
         if isinstance(read_back, dict) and read_back.get("ok") is False:
             out["read_back_failed"] = True
+    if out["ok"] is False and "error_code" not in out:
+        if recorded_error:
+            rec_code = recorded_error.get("error_code")
+            rec_type = recorded_error.get("error_type")
+            if isinstance(rec_code, str) and _ERROR_CODE.match(rec_code):
+                out["error_code"] = rec_code
+            if isinstance(rec_type, str) and _ERROR_TYPE.match(rec_type):
+                out["error_type"] = rec_type
+        if "error_code" not in out:
+            out["error_code"] = _fallback_error_code_from_result(result)
     return out
 
 
@@ -322,21 +411,27 @@ class PostHogMiddleware:
             return await call_next(ctx)
 
         started = time.monotonic()
-        try:
-            result = await call_next(ctx)
-        except Exception as error:
-            if ctx.method == "tools/call":
-                self._emit_tool(ctx, started, {"ok": False, "error_type": type(error).__name__})
-            raise
         if ctx.method == "initialize":
+            result = await call_next(ctx)
             # Only 2025-era clients (every real one as of 2026-09) send
             # `initialize`; the 2026-07-28 protocol has no handshake at all. So
             # this event answers "connected but never called a tool" for today's
             # clients, and every `mcp_tool_called` carries the client name anyway.
             self._telemetry.capture("mcp_client_connected", _client_properties(ctx))
-        else:
-            self._emit_tool(ctx, started, _outcome(result))
-        return result
+            return result
+
+        error_slot: dict[str, str] = {}
+        token = _TOOL_ERROR_SLOT.set(error_slot)
+        try:
+            try:
+                result = await call_next(ctx)
+            except Exception as error:
+                self._emit_tool(ctx, started, {"ok": False, **classify_exception_for_telemetry(error)})
+                raise
+            self._emit_tool(ctx, started, _outcome(result, recorded_error=error_slot))
+            return result
+        finally:
+            _TOOL_ERROR_SLOT.reset(token)
 
     def _emit_tool(self, ctx: Any, started: float, outcome: dict[str, Any]) -> None:
         params = ctx.params if isinstance(ctx.params, Mapping) else {}

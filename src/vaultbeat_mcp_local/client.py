@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote
+
+from vaultbeat_mcp_local.app_paths import MEMBERSHIP
+
+_LOG = logging.getLogger("vaultbeat_mcp_local.client")
 
 if TYPE_CHECKING:
     import httpx
@@ -51,8 +57,14 @@ class VaultbeatTrialExpiredError(VaultbeatCloudError):
     """
 
     def __init__(self, trial_ended_at: str | None = None) -> None:
-        self.trial_ended_at = trial_ended_at
-        when = f" on {trial_ended_at[:10]}" if trial_ended_at else ""
+        safe_ended = server_token(trial_ended_at, _ISO_TIMESTAMP)
+        if safe_ended is not None:
+            try:
+                datetime.fromisoformat(safe_ended)
+            except ValueError:
+                safe_ended = None
+        self.trial_ended_at = safe_ended
+        when = f" on {safe_ended[:10]}" if safe_ended else ""
         # vb-005 (2026-08-26): the old sentence said "open the app and
         # subscribe" without a location or a price — and the app's own
         # settings row was not tappable, so the user stood at the door with
@@ -63,10 +75,11 @@ class VaultbeatTrialExpiredError(VaultbeatCloudError):
         super().__init__(
             f"Your Vaultbeat Pro trial ended{when}. "
             "To restore access: open the Vaultbeat app on your iPhone -> "
-            "Settings -> Membership, and pick a Pro plan ($9.99/month, "
-            "$29.99/year, or $74.99 once, forever). Nothing was deleted - "
-            "your health data is still encrypted in your account and "
-            "reappears the moment Pro is active."
+            f"{MEMBERSHIP}, and pick a Pro plan ($9.99/mo, "
+            "$29.99/yr, or $74.99 lifetime). Nothing on your iPhone was deleted - "
+            "your health data remains on your iPhone, and end-to-end encrypted "
+            "cloud copies follow the retention policy at https://vaultbeat.app/privacy. "
+            "AI access resumes the moment Pro is active."
         )
 
 
@@ -133,7 +146,7 @@ class VaultbeatRecordNotAgentWritableError(VaultbeatCloudError):
 class VaultbeatWeightNeedsAppleHealthError(VaultbeatCloudError):
     """No iPhone of this account will carry an AI's weight into Apple Health.
 
-    A weight has one home, Apple Health (owner, 2026-10-03). `mcp-write-body`
+    A weight has one home, Apple Health. `mcp-write-body`
     therefore refuses a weight unless some phone of the account has reported that
     "Allow AI to update Apple Health" is on and body-mass access is granted
     (GitHub #46, 2026-10-06) — accepted, it would have lived only in the cloud,
@@ -146,9 +159,8 @@ class VaultbeatWeightNeedsAppleHealthError(VaultbeatCloudError):
 
     Three states produce it, and the sentence has to fix each: the switch off; the
     switch on but writing Weight never asked (Settings → Health data access asks —
-    the Health app lists no Weight row to turn on until iOS has asked, owner's
-    phone with State of Mind, 2026-10-07); Weight asked and declined (only the
-    Health app can turn it back on).
+    the Health app lists no Weight row to turn on until iOS has asked); Weight
+    asked and declined (only the Health app can turn it back on).
     """
 
     def __init__(self) -> None:
@@ -240,7 +252,7 @@ KNOWN_ERROR_CODES = frozenset({
     "invalid_envelopes", "invalid_fields", "invalid_invite_code", "invalid_items",
     "invalid_json", "invalid_metric_type", "invalid_request", "invalid_token",
     "method_not_allowed", "missing_blob_fields", "missing_required_recipient",
-    "not_active", "not_found", "owner_mismatch", "rate_limited",
+    "not_active", "not_found", "owner_mismatch", "payload_too_large", "rate_limited",
     "relationship_conflict", "rpc_failed", "signature_invalid",
     "too_many_blob_ids", "too_many_items", "trial_expired", "unauthorized",
     "unsupported_metric_type", "upsert_failed", "weight_needs_apple_health", "write_conflict",
@@ -256,6 +268,11 @@ _ISO_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}(T[0-9:.]{5,15}(Z|[+-]\d{2}:?\d{2
 _UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _DEVICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 _PUBLIC_KEY_BASE64 = re.compile(r"[A-Za-z0-9+/]{20,256}={0,2}")
+#: Strict ASCII marketing semver (`major.minor` or `major.minor.patch`, bounded
+#: per segment to prevent Python 3.11+ int-string DoS and Unicode-digit bypass).
+#: Anti-pattern 23: version strings from the cloud or App Store Lookup must
+#: match this shape before reaching `vaultbeat_doctor` or an agent's context.
+_APP_VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}(?:\.[0-9]{1,6})?")
 
 
 def server_token(value: Any, shape: re.Pattern[str]) -> str | None:
@@ -263,6 +280,71 @@ def server_token(value: Any, shape: re.Pattern[str]) -> str | None:
     if not isinstance(value, str) or not shape.fullmatch(value):
         return None
     return value
+
+
+def sanitize_app_version(value: Any) -> str | None:
+    """Return `value` if it is a strict ASCII `major.minor[.patch]` string, else None."""
+    return server_token(value, _APP_VERSION)
+
+
+def parse_semver_tuple(value: str) -> tuple[int, int, int] | None:
+    """Parse a strict `major.minor[.patch]` string into a numeric 3-tuple."""
+    cleaned = sanitize_app_version(value)
+    if cleaned is None:
+        return None
+    parts = [int(part) for part in cleaned.split(".")]
+    return (parts[0], parts[1], parts[2] if len(parts) == 3 else 0)
+
+
+def sanitize_app_versions(values: Any) -> list[str]:
+    """Keep only valid semver strings, deduplicated and numerically sorted."""
+    if not isinstance(values, list):
+        return []
+    parsed: dict[str, tuple[int, int, int]] = {}
+    for item in values:
+        cleaned = sanitize_app_version(item)
+        if cleaned is None:
+            continue
+        ver_tuple = parse_semver_tuple(cleaned)
+        if ver_tuple is not None:
+            parsed[cleaned] = ver_tuple
+    return sorted(parsed, key=lambda ver: (parsed[ver], ver))
+
+
+def sanitize_producers_payload(payload: Any) -> dict[str, Any] | None:
+    """Validate and normalise `GET /mcp-sync?fields=producers` (Anti-pattern 23).
+
+    Returns `None` when the body lacks the pinned schema (e.g., an older edge
+    function that ignored `fields` and returned `{"envelopes": [...]}` or sent
+    non-boolean flags). Malformed version entries are dropped rather than echoed.
+    """
+    if not isinstance(payload, dict):
+        return None
+    raw_owner = payload.get("owner_app_versions")
+    owner_unversioned = payload.get("owner_has_unversioned")
+    partner_shared = payload.get("partner_shared")
+    if (
+        not isinstance(raw_owner, list)
+        or not isinstance(owner_unversioned, bool)
+        or not isinstance(partner_shared, bool)
+    ):
+        return None
+    if partner_shared:
+        raw_partner = payload.get("partner_app_versions")
+        partner_unversioned = payload.get("partner_has_unversioned")
+        if not isinstance(raw_partner, list) or not isinstance(partner_unversioned, bool):
+            return None
+        partner_versions = sanitize_app_versions(raw_partner)
+    else:
+        partner_versions = []
+        partner_unversioned = False
+    return {
+        "owner_app_versions": sanitize_app_versions(raw_owner),
+        "owner_has_unversioned": owner_unversioned,
+        "partner_shared": partner_shared,
+        "partner_app_versions": partner_versions,
+        "partner_has_unversioned": partner_unversioned,
+    }
 
 
 def _user_agent() -> str:
@@ -378,6 +460,60 @@ class VaultbeatCloudClient:
         # Test seam only: lets the retry tests drive httpx.MockTransport
         # through the real request path. Production callers never pass it.
         self._transport = transport
+        # Lazy shared AsyncClient bound to the running event loop (#160 #4).
+        # Keeping httpx out of __init__ preserves fast cache-hit CLI startup;
+        # tracking loop identity lets repeated `asyncio.run(...)` calls open a
+        # clean client instead of hitting a closed-loop transport.
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: Any | None = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        import asyncio
+
+        import httpx
+
+        loop = asyncio.get_running_loop()
+        if (
+            self._http_client is not None
+            and not self._http_client.is_closed
+            and self._http_client_loop is loop
+        ):
+            return self._http_client
+        self._http_client = httpx.AsyncClient(
+            timeout=self._timeout(),
+            transport=self._transport,
+            headers={"user-agent": _user_agent()},
+        )
+        self._http_client_loop = loop
+        return self._http_client
+
+    async def aclose(self) -> None:
+        """Close the pooled `httpx.AsyncClient` if it belongs to the active event loop.
+
+        Across sequential `asyncio.run(...)` calls, the client opened on loop 1
+        cannot be awaited on loop 2 once loop 1 has closed (`RuntimeError: Event
+        loop is closed` on pooled keep-alive transports). Only await `aclose()`
+        when the client's bound loop is the current non-closed running loop.
+        """
+        import asyncio
+
+        client = self._http_client
+        client_loop = self._http_client_loop
+        self._http_client = None
+        self._http_client_loop = None
+        if client is None or client.is_closed:
+            return
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if client_loop is not running_loop or client_loop.is_closed():
+            return
+        try:
+            await client.aclose()
+        except RuntimeError as exc:
+            if "closed" not in str(exc).lower():
+                raise
 
     def _timeout(self) -> httpx.Timeout:
         """httpx timeout with a short connect and a long read.
@@ -434,36 +570,32 @@ class VaultbeatCloudClient:
         max_attempts = 1 if path in self.NON_IDEMPOTENT_PATHS else 1 + self.MAX_TRANSIENT_RETRIES
 
         last_error: Exception | None = None
-        async with httpx.AsyncClient(
-            timeout=self._timeout(),
-            transport=self._transport,
-            headers={"user-agent": _user_agent()},
-        ) as client:
-            for attempt in range(max_attempts):
-                if attempt > 0:
-                    await asyncio.sleep(self.RETRY_BACKOFF_SECONDS * attempt)
-                try:
-                    response = await client.request(
-                        method,
-                        f"{self.api_base_url}{path}",
-                        headers=headers,
-                        params=params,
-                        json=json,
-                    )
-                except transient_exceptions as error:
-                    last_error = error
-                    continue
-                if attempt < max_attempts - 1 and (
-                    response.status_code in self.RETRYABLE_STATUS_CODES
-                    or self._is_transient_read_timeout(method, path, response)
-                ):
-                    # Not cleared: if the NEXT attempt dies with a transport
-                    # error, the raise below should still be able to name the
-                    # 5xx that preceded it rather than reporting only the last
-                    # symptom of a mixed sequence.
-                    last_error = VaultbeatCloudError(f"HTTP {response.status_code}")
-                    continue
-                return response
+        client = self._get_http_client()
+        for attempt in range(max_attempts):
+            if attempt > 0:
+                await asyncio.sleep(self.RETRY_BACKOFF_SECONDS * attempt)
+            try:
+                response = await client.request(
+                    method,
+                    f"{self.api_base_url}{path}",
+                    headers=headers,
+                    params=params,
+                    json=json,
+                )
+            except transient_exceptions as error:
+                last_error = error
+                continue
+            if attempt < max_attempts - 1 and (
+                response.status_code in self.RETRYABLE_STATUS_CODES
+                or self._is_transient_read_timeout(method, path, response)
+            ):
+                # Not cleared: if the NEXT attempt dies with a transport
+                # error, the raise below should still be able to name the
+                # 5xx that preceded it rather than reporting only the last
+                # symptom of a mixed sequence.
+                last_error = VaultbeatCloudError(f"HTTP {response.status_code}")
+                continue
+            return response
         raise VaultbeatCloudError(
             f"Cloud request failed after {max_attempts} attempt(s): "
             f"{type(last_error).__name__ if last_error else 'transient error'}: {last_error}"
@@ -576,6 +708,29 @@ class VaultbeatCloudClient:
         if not isinstance(catalog, list):
             return None
         return [row for row in catalog if isinstance(row, dict)]
+
+    async def sync_producers(self, server_token: str) -> dict[str, Any] | None:
+        """Fetch observed production iOS app versions (`GET /mcp-sync?fields=producers`).
+
+        Best-effort diagnostic probe for `vaultbeat_doctor`: degrades cleanly to
+        `None` on older `mcp-sync` deployments (HTTP 400 `invalid_fields` or
+        legacy envelope payloads), HTTP 404, or network/timeout failures so it
+        never breaks `doctor`. Every version string is strictly validated against
+        `^\\d+\\.\\d+(?:\\.\\d+)?$` (Anti-pattern 23).
+        """
+        import httpx
+
+        try:
+            response = await self._request(
+                "GET",
+                "/mcp-sync",
+                headers={"Authorization": f"Bearer {server_token}"},
+                params={"fields": "producers"},
+            )
+            payload = self._decode_response(response)
+        except (VaultbeatCloudError, httpx.HTTPError, OSError, TimeoutError):
+            return None
+        return sanitize_producers_payload(payload)
 
     # Kept in step with mcp-sync's MAX_BLOB_IDS. Exceeding it is a 400, so the
     # caller chunks; this is the COUNT ceiling, and it is the second of two.
@@ -785,6 +940,30 @@ class VaultbeatCloudClient:
         )
         return self._decode_response(response)
 
+    async def write_sexual_activity_blob(
+        self,
+        server_token: str,
+        *,
+        blob: dict[str, Any],
+        envelopes: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Agent-write path for sexual activity entries (GitHub #38, #150).
+        Same shape as state_of_mind; the edge fn narrows to metric_type="sexual_activity"
+        and owner_user + own mcp_server recipients only."""
+
+        response = await self._request(
+            "POST",
+            "/mcp-write-sexual-activity",
+            headers={"Authorization": f"Bearer {server_token}"},
+            json={"blob": blob, "envelopes": envelopes},
+        )
+        return self._decode_response(response)
+
+    #: Server ceiling per `mcp-report-decrypt-failures` request (`MAX_ITEMS = 500`
+    #: on pre-Wave-10 edge deployments). Chunking at <= 500 ensures every batch
+    #: succeeds against both older and newer edge functions.
+    MAX_DECRYPT_FAILURE_ITEMS = 500
+
     async def report_decrypt_failures(
         self,
         server_token: str,
@@ -805,20 +984,62 @@ class VaultbeatCloudClient:
         iOS can forget its upload fingerprint and re-upload it, regardless of
         what the owner-side check concluded. See docs/code-map.md Invariant 34.
 
-        Best-effort by design (see the caller in service.py): a report that
-        never arrives just means this blob waits for the next call that
-        reaches it, not a broken read.
+        Chunks into batches of `<= MAX_DECRYPT_FAILURE_ITEMS` (500) and decodes
+        each response via `_decode_response` so HTTP 400/5xx rejections are
+        logged and surfaced instead of silently swallowed.
         """
 
         if not items:
             return
 
-        await self._request(
-            "POST",
-            "/mcp-report-decrypt-failures",
-            headers={"Authorization": f"Bearer {server_token}"},
-            json={"items": items},
-        )
+        deduped: list[dict[str, str]] = []
+        seen_keys: set[tuple[str, str]] = set()
+        for item in items:
+            blob_id = item.get("blob_id")
+            metric_type = item.get("metric_type")
+            if isinstance(blob_id, str) and isinstance(metric_type, str):
+                key = (blob_id, metric_type)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+            deduped.append(item)
+
+        batch_size = self.MAX_DECRYPT_FAILURE_ITEMS
+        total_batches = (len(deduped) + batch_size - 1) // batch_size
+        first_error: Exception | None = None
+        for batch_index, offset in enumerate(range(0, len(deduped), batch_size), start=1):
+            batch = deduped[offset : offset + batch_size]
+            try:
+                response = await self._request(
+                    "POST",
+                    "/mcp-report-decrypt-failures",
+                    headers={"Authorization": f"Bearer {server_token}"},
+                    json={"items": batch},
+                )
+                self._decode_response(response)
+            except VaultbeatTrialExpiredError as exc:
+                _LOG.warning(
+                    "report_decrypt_failures aborted on batch %d/%d (%d items): %s",
+                    batch_index,
+                    total_batches,
+                    len(batch),
+                    type(exc).__name__,
+                )
+                raise
+            except VaultbeatCloudError as exc:
+                _LOG.warning(
+                    "report_decrypt_failures batch %d/%d (%d items) failed: %s",
+                    batch_index,
+                    total_batches,
+                    len(batch),
+                    exc,
+                )
+                if first_error is None:
+                    first_error = exc
+                if exc.status_code in (401, 403):
+                    break
+        if first_error is not None:
+            raise first_error
 
     async def report_bind_started(
         self, setup_code: str, *, os_name: str | None, client_version: str | None

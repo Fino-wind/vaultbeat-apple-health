@@ -2,7 +2,7 @@
 
 Observed 2026-08-17: `bind` run from Hermes' TUI produced a blank gap where the
 QR code should be, and the agent — reading a tool result that plainly contained
-one — told the user "QR 码已经弹出来了！" and asked them to scan it. The user was
+one — told the user "The QR code has popped up!" and asked them to scan it. The user was
 pointed confidently at nothing.
 
 That failure is not fixable from the agent's side. It receives bytes, has no

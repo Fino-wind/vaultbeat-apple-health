@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -21,6 +22,7 @@ from vaultbeat_mcp_local.analysis import (
     compare_periods,
     correlate,
     daily_series,
+    daily_series_with_counts,
     series_catalog,
     trend,
 )
@@ -30,8 +32,19 @@ from vaultbeat_mcp_local.analysis import (
 from vaultbeat_mcp_local.analysis import (
     lookup as series_lookup,
 )
-from vaultbeat_mcp_local.app_paths import AUTHORIZED_SERVERS, CONNECT_SERVER, HEALTH_ACCESS, RESYNC
-from vaultbeat_mcp_local.cache import LocalRecordCache
+from vaultbeat_mcp_local.app_paths import (
+    AUTHORIZED_SERVERS,
+    CONNECT_SERVER,
+    HEALTH_ACCESS,
+    MEMBERSHIP,
+    RESYNC,
+)
+from vaultbeat_mcp_local.cache import (
+    UNDECRYPTABLE_RETRY_TTL_SECONDS,
+    LocalRecordCache,
+    is_undecryptable_entry_fresh,
+    parse_valid_xmin,
+)
 from vaultbeat_mcp_local.client import (
     _ISO_TIMESTAMP,
     _REQUEST_ID,
@@ -42,6 +55,10 @@ from vaultbeat_mcp_local.client import (
     VaultbeatRecordNotAgentWritableError,
     VaultbeatTrialExpiredError,
     VaultbeatUnsupportedMetricError,
+    parse_semver_tuple,
+    sanitize_app_version,
+    sanitize_app_versions,
+    sanitize_producers_payload,
     server_token,
 )
 from vaultbeat_mcp_local.crypto import (
@@ -52,6 +69,7 @@ from vaultbeat_mcp_local.crypto import (
     decrypt_blob_payload,
     encrypt_blob_payload,
 )
+from vaultbeat_mcp_local.prompts import PRO_PLANS, parse_trial_deadline
 from vaultbeat_mcp_local.store import (
     DEFAULT_API_BASE_URL,
     PAIRING_GUIDANCE,
@@ -96,6 +114,10 @@ METRIC_PROFILE = "profile"
 # Apple Health's State of Mind (HKStateOfMind) and the moods an agent records
 # (GitHub #13). Two payload shapes, like symptom — see STATE_OF_MIND_KINDS.
 METRIC_STATE_OF_MIND = "state_of_mind"
+# Sexual activity entries (GitHub #38, #150): AI/app entries for intercourse
+# and masturbation; intercourse optionally syncs to Apple Health & partner,
+# while masturbation stays strictly private in Vaultbeat E2EE only.
+METRIC_SEXUAL_ACTIVITY = "sexual_activity"
 
 # Every metric kind this layer understands. Doubles as the safety gate for
 # anything derived from a caller-supplied metric_type (cache file names, the
@@ -122,6 +144,7 @@ KNOWN_METRIC_TYPES = frozenset(
         METRIC_BASAL_ENERGY,
         METRIC_PROFILE,
         METRIC_STATE_OF_MIND,
+        METRIC_SEXUAL_ACTIVITY,
     }
 )
 
@@ -132,16 +155,12 @@ KNOWN_METRIC_TYPES = frozenset(
 # Anything below the threshold means the Watch was off the wrist or had not
 # synced — NOT that the person's metabolism dropped.
 #
-# 22 (≥91.7% coverage) is picked from the real distribution, not by feel. Over
-# 655 days of the owner's history the shape is strongly bimodal — 598 days at
-# 24 buckets, then a clean gap, then a long tail at ≤20 — so every threshold in
-# 18..22 flags exactly the same days on a 14- or 30-day window. Given a flat
-# region, take its top edge: <24 and <23 would also flag days short by a single
-# bucket (~80 kcal, ~4%), and a flag that fires on noise is a flag people learn
-# to ignore. <16 was rejected outright: it misses 2026-08-19 (16 buckets,
-# 1221 kcal), which is precisely the day that must not enter an average.
+# 22 (≥91.7% coverage) sits at the top edge of the gap between fully-covered
+# 24-bucket days and watch-off-wrist days: <24 or <23 would flag days short by
+# a single bucket (~4%), while <16 misses half-covered charger days that skew
+# averages downward.
 #
-# 22 also survives a move to a DST timezone, which is not hypothetical here —
+# 22 also survives a move to a DST timezone:
 # a local calendar day is 23 or 25 UTC hours on the two changeover days, and
 # <23 would raise a false alarm on one of them every year.
 _BASAL_HOURS_PER_DAY = 24
@@ -245,8 +264,11 @@ _SYMPTOM_TEXT_MAX = 2_000
 _SYMPTOM_LABEL_MAX = 120
 _SYMPTOM_TRIGGERS_MAX = 20
 
-# Menstrual flow enum (mirrors the iOS HKCategoryValueVaginalBloodFlow mapping).
+# Menstrual flow enum (mirrors the iOS HKCategoryValueVaginalBleeding mapping).
 MENSTRUAL_FLOW_VALUES = frozenset({"unspecified", "light", "medium", "heavy", "none"})
+# Levels that count as actual menstrual bleeding for cycle-start detection.
+# Keep in sync with Swift `VaultbeatMenstrualFlowLevel.isBleeding`.
+_BLEEDING_LEVELS = frozenset({"unspecified", "light", "medium", "heavy"})
 
 # ── State of mind (2026-10-04, GitHub #13) ────────────────────────────────────
 #
@@ -298,6 +320,19 @@ _STATE_OF_MIND_KIND_BY_KEY = {
 }
 _STATE_OF_MIND_NOTE_MAX = 2_000
 
+# ── Sexual activity (GitHub #38, #150) ────────────────────────────────────────
+#
+# Wire contract shared across MCP, Edge (`mcp-write-sexual-activity`), and iOS
+# (`VaultbeatSexualActivityEntryPayload`). `intercourse` may sync to Apple
+# Health (when enabled on iPhone) and partner (when `sexual_activity_detail` is
+# enabled); `masturbation` stays strictly in Vaultbeat E2EE only.
+SEXUAL_ACTIVITY_TYPES = ("intercourse", "masturbation")
+SEXUAL_ACTIVITY_PROTECTION_TYPES = ("condom", "pill", "iud", "none", "other")
+SEXUAL_ACTIVITY_FILTER_TYPES = ("all", "intercourse", "masturbation")
+_SEXUAL_ACTIVITY_DURATION_MAX = 720
+_SEXUAL_ACTIVITY_NOTES_MAX = 2_000
+_SEXUAL_ACTIVITY_DEDUP_SECONDS = 7_200
+
 class CloudClientProtocol(Protocol):
     async def poll_binding(self, poll_id: str) -> PollBindingResult: ...
 
@@ -320,6 +355,8 @@ class CloudClientProtocol(Protocol):
         self, server_token: str, *, blob_ids: list[str], metric_type: str | None = None
     ) -> list[dict[str, Any]]: ...
 
+    async def sync_producers(self, server_token: str) -> dict[str, Any] | None: ...
+
     async def write_strength_blob(
         self, server_token: str, *, blob: dict[str, Any], envelopes: list[dict[str, Any]]
     ) -> dict[str, Any]: ...
@@ -341,6 +378,10 @@ class CloudClientProtocol(Protocol):
     ) -> dict[str, Any]: ...
 
     async def write_state_of_mind_blob(
+        self, server_token: str, *, blob: dict[str, Any], envelopes: list[dict[str, Any]]
+    ) -> dict[str, Any]: ...
+
+    async def write_sexual_activity_blob(
         self, server_token: str, *, blob: dict[str, Any], envelopes: list[dict[str, Any]]
     ) -> dict[str, Any]: ...
 
@@ -479,8 +520,47 @@ class MenstrualSample:
 
 
 @dataclass(frozen=True)
+class CycleCodedSample:
+    """One HealthKit cycle/reproductive category sample with a coded value."""
+
+    start_date: str
+    end_date: str
+    value: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"start_date": self.start_date, "end_date": self.end_date, "value": self.value}
+
+
+@dataclass(frozen=True)
+class CycleIntervalSample:
+    """One HealthKit cycle/reproductive category sample carrying only start/end."""
+
+    start_date: str
+    end_date: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"start_date": self.start_date, "end_date": self.end_date}
+
+
+@dataclass(frozen=True)
+class SexualActivitySample:
+    """One HealthKit sexualActivity sample preserving optional protection metadata."""
+
+    start_date: str
+    end_date: str
+    protection_used: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "start_date": self.start_date,
+            "end_date": self.end_date,
+            "protection_used": self.protection_used,
+        }
+
+
+@dataclass(frozen=True)
 class MenstrualDay:
-    """One day's menstrual samples decoded from a metric_type="menstrual" blob.
+    """One day's menstrual and reproductive samples decoded from a metric_type="menstrual" blob.
 
     Menstrual data is sensitive: it only reaches this server when the user explicitly
     opted in on iOS, and never leaves the device beyond locally-decrypted tool results.
@@ -490,20 +570,45 @@ class MenstrualDay:
     day_start_date: str
     samples: list[MenstrualSample]
     owner_user_id: str | None = None
+    ovulation_tests: tuple[CycleCodedSample, ...] = ()
+    cervical_mucus: tuple[CycleCodedSample, ...] = ()
+    intermenstrual_bleeding: tuple[CycleIntervalSample, ...] = ()
+    sexual_activity: tuple[SexualActivitySample, ...] = ()
+    contraceptives: tuple[CycleCodedSample, ...] = ()
+    pregnancy_tests: tuple[CycleCodedSample, ...] = ()
+    progesterone_tests: tuple[CycleCodedSample, ...] = ()
+    basal_body_temp_c: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "day_id": self.day_id,
             "day_start_date": self.day_start_date,
             **_local_date_fields(self.day_start_date),
             "samples": [sample.to_dict() for sample in self.samples],
             "owner_user_id": self.owner_user_id,
         }
+        if self.ovulation_tests:
+            out["ovulation_tests"] = [s.to_dict() for s in self.ovulation_tests]
+        if self.cervical_mucus:
+            out["cervical_mucus"] = [s.to_dict() for s in self.cervical_mucus]
+        if self.intermenstrual_bleeding:
+            out["intermenstrual_bleeding"] = [s.to_dict() for s in self.intermenstrual_bleeding]
+        if self.sexual_activity:
+            out["sexual_activity"] = [s.to_dict() for s in self.sexual_activity]
+        if self.contraceptives:
+            out["contraceptives"] = [s.to_dict() for s in self.contraceptives]
+        if self.pregnancy_tests:
+            out["pregnancy_tests"] = [s.to_dict() for s in self.pregnancy_tests]
+        if self.progesterone_tests:
+            out["progesterone_tests"] = [s.to_dict() for s in self.progesterone_tests]
+        if self.basal_body_temp_c is not None:
+            out["basal_body_temp_c"] = self.basal_body_temp_c
+        return out
 
 
 @dataclass(frozen=True)
 class ActivityDay:
-    """One calendar day's activity rings decoded from a metric_type="activity" blob."""
+    """One calendar day's activity, vitals, mobility, and audio decoded from an activity blob."""
 
     day_id: str
     day_start_date: str
@@ -513,17 +618,83 @@ class ActivityDay:
     stand_minutes: int
     distance_meters: float | None
     owner_user_id: str | None = None
+    flights_climbed: int | None = None
+    time_in_daylight_minutes: float | None = None
+    walking_hr_avg_bpm: float | None = None
+    hr_recovery_1min_bpm: float | None = None
+    body_temp_c: float | None = None
+    spo2_pct: float | None = None
+    breathing_disturbances_per_hr: float | None = None
+    walking_speed_mps: float | None = None
+    walking_step_length_m: float | None = None
+    walking_asymmetry_pct: float | None = None
+    walking_double_support_pct: float | None = None
+    walking_steadiness_pct: float | None = None
+    env_audio_db: float | None = None
+    headphone_audio_db: float | None = None
+
+    @property
+    def is_optional_metrics_only(self) -> bool:
+        """True when all core activity rings are 0 and the blob only exists for optional metrics.
+
+        iOS writes non-optional zeros for stepCount/activeEnergyKcal/exerciseMinutes/standMinutes
+        when a day is emitted solely because one of the 14 extended metrics was recorded (for
+        example headphone audio or body temperature on a watch-off day). Surfacing those zeros as
+        measured activity would fabricate 0 steps and 0 kcal active energy in TDEE.
+        """
+        return (
+            self.step_count == 0
+            and self.active_energy_kcal == 0
+            and self.exercise_minutes == 0
+            and self.stand_minutes == 0
+            and any(
+                value is not None
+                for value in (
+                    self.flights_climbed,
+                    self.time_in_daylight_minutes,
+                    self.walking_hr_avg_bpm,
+                    self.hr_recovery_1min_bpm,
+                    self.body_temp_c,
+                    self.spo2_pct,
+                    self.breathing_disturbances_per_hr,
+                    self.walking_speed_mps,
+                    self.walking_step_length_m,
+                    self.walking_asymmetry_pct,
+                    self.walking_double_support_pct,
+                    self.walking_steadiness_pct,
+                    self.env_audio_db,
+                    self.headphone_audio_db,
+                )
+            )
+        )
 
     def to_dict(self) -> dict[str, Any]:
+        optional_only = self.is_optional_metrics_only
         return {
             "day_id": self.day_id,
             "day_start_date": self.day_start_date,
             **_local_date_fields(self.day_start_date),
-            "step_count": self.step_count,
-            "active_energy_kcal": self.active_energy_kcal,
-            "exercise_minutes": self.exercise_minutes,
-            "stand_minutes": self.stand_minutes,
-            "distance_meters": self.distance_meters,
+            "step_count": None if optional_only else self.step_count,
+            "active_energy_kcal": None if optional_only else self.active_energy_kcal,
+            "exercise_minutes": None if optional_only else self.exercise_minutes,
+            "stand_minutes": None if optional_only else self.stand_minutes,
+            "distance_meters": (
+                None if (optional_only and self.distance_meters == 0) else self.distance_meters
+            ),
+            "flights_climbed": self.flights_climbed,
+            "time_in_daylight_minutes": self.time_in_daylight_minutes,
+            "walking_hr_avg_bpm": self.walking_hr_avg_bpm,
+            "hr_recovery_1min_bpm": self.hr_recovery_1min_bpm,
+            "body_temp_c": self.body_temp_c,
+            "spo2_pct": self.spo2_pct,
+            "breathing_disturbances_per_hr": self.breathing_disturbances_per_hr,
+            "walking_speed_mps": self.walking_speed_mps,
+            "walking_step_length_m": self.walking_step_length_m,
+            "walking_asymmetry_pct": self.walking_asymmetry_pct,
+            "walking_double_support_pct": self.walking_double_support_pct,
+            "walking_steadiness_pct": self.walking_steadiness_pct,
+            "env_audio_db": self.env_audio_db,
+            "headphone_audio_db": self.headphone_audio_db,
             "owner_user_id": self.owner_user_id,
         }
 
@@ -961,7 +1132,7 @@ class SymptomEntry:
     under — carried in the payload for the reason `log_weight_entry` gives: a
     date string has no timezone for two machines to disagree about.
 
-    `onset_at` is None when only the day is known ("昨天头疼"), which is honest
+    `onset_at` is None when only the day is known ("headache yesterday"), which is honest
     where a fabricated midnight would not be. `deleted` marks a tombstone: the
     blob that once held the entry now holds nothing but its id.
     """
@@ -1100,6 +1271,53 @@ class StateOfMindRecord:
         return row
 
 
+@dataclass(frozen=True)
+class SexualActivityRecord:
+    """One sexual activity record from `sexual_activity` blobs or HealthKit `menstrual` blobs.
+
+    `source` is `"ai_agent"` or `"app"` for entries stored under `metric_type="sexual_activity"`
+    and `"apple_health"` for HealthKit `sexualActivity` samples imported via `menstrual` blobs.
+    """
+
+    activity_type: str
+    occurred_at: str
+    source: str
+    owner_user_id: str | None = None
+    entry_id: str | None = None
+    end_date: str | None = None
+    protection_used: bool | None = None
+    protection_type: str | None = None
+    duration_minutes: int | None = None
+    notes: str | None = None
+    updated_at: str | None = None
+    deleted: bool = False
+
+    def local_date(self) -> str:
+        return str(_local_date_fields(self.occurred_at).get("local_date") or "")
+
+    def sort_key(self) -> str:
+        parsed = _wire_instant_or_none(self.occurred_at)
+        if parsed is not None:
+            return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        return self.occurred_at
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "activity_type": self.activity_type,
+            "occurred_at": self.occurred_at,
+            **_local_date_fields(self.occurred_at, with_time=True),
+            "end_date": self.end_date,
+            "protection_used": self.protection_used,
+            "protection_type": self.protection_type,
+            "duration_minutes": self.duration_minutes,
+            "notes": self.notes,
+            "source": self.source,
+            "updated_at": self.updated_at,
+            "owner_user_id": self.owner_user_id,
+        }
+
+
 def _require_mapping(payload: Any, metric: str) -> dict[str, Any]:
     if not isinstance(payload, dict):
         raise VaultbeatCryptoError(f"{metric} payload must be a JSON object")
@@ -1126,14 +1344,48 @@ def parse_water_day(payload: Any, *, owner_user_id: str | None = None) -> WaterD
 
 
 def _optional_number(data: dict[str, Any], key: str, metric: str) -> float | None:
-    """A numeric-or-null field; a present-but-non-numeric value is a contract violation."""
+    """A finite numeric-or-null field; non-numeric or non-finite values violate the contract."""
 
     value = data.get(key)
     if value is None:
         return None
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise VaultbeatCryptoError(f"{metric} payload has non-numeric {key}")
-    return float(value)
+    number = float(value)
+    if not math.isfinite(number):
+        raise VaultbeatCryptoError(f"{metric} payload has non-finite {key}")
+    return number
+
+
+def _optional_int(data: dict[str, Any], key: str, metric: str) -> int | None:
+    """A finite integer-or-null field; rejects bools, non-numbers, non-finite and fractional floats."""
+
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise VaultbeatCryptoError(f"{metric} payload has non-numeric {key}")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise VaultbeatCryptoError(f"{metric} payload has non-finite {key}")
+        if not value.is_integer():
+            raise VaultbeatCryptoError(f"{metric} payload has non-integer {key}")
+        return int(value)
+    return int(value)
+
+
+def _require_finite_number(
+    data: dict[str, Any], key: str, metric: str, *, default: float = 0
+) -> float:
+    """A finite number with a default when omitted; rejects None, bool, non-numeric, and non-finite."""
+
+    value = data.get(key, default)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise VaultbeatCryptoError(f"{metric} payload has non-numeric {key}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise VaultbeatCryptoError(f"{metric} payload has non-finite {key}")
+    return number
 
 
 def parse_body_day(payload: Any, *, owner_user_id: str | None = None) -> BodyDay:
@@ -1164,27 +1416,42 @@ def parse_activity_day(payload: Any, *, owner_user_id: str | None = None) -> Act
     """Decode a decrypted activity blob into a typed ActivityDay.
 
     Wire contract mirrors iOS VaultbeatActivitySharedCloudPayload:
-    {dayID, dayStartDate, stepCount, activeEnergyKcal, exerciseMinutes, standMinutes, distanceMeters}.
+    {dayID, dayStartDate, stepCount, activeEnergyKcal, exerciseMinutes, standMinutes,
+    distanceMeters, plus 14 optional vitals/mobility/audio/daylight/flights fields}.
     """
 
     data = _require_mapping(payload, METRIC_ACTIVITY)
-    step_count = data.get("stepCount", 0)
-    if not isinstance(step_count, (int, float)) or isinstance(step_count, bool):
-        raise VaultbeatCryptoError("activity payload has non-numeric stepCount")
-    active_energy = data.get("activeEnergyKcal", 0)
-    if not isinstance(active_energy, (int, float)) or isinstance(active_energy, bool):
-        raise VaultbeatCryptoError("activity payload has non-numeric activeEnergyKcal")
-    exercise_minutes = data.get("exerciseMinutes", 0)
-    stand_minutes = data.get("standMinutes", 0)
+    step_count = _require_finite_number(data, "stepCount", METRIC_ACTIVITY, default=0)
+    active_energy = _require_finite_number(data, "activeEnergyKcal", METRIC_ACTIVITY, default=0)
+    exercise_minutes = _require_finite_number(data, "exerciseMinutes", METRIC_ACTIVITY, default=0)
+    stand_minutes = _require_finite_number(data, "standMinutes", METRIC_ACTIVITY, default=0)
     return ActivityDay(
         day_id=str(data["dayID"]),
         day_start_date=str(data["dayStartDate"]),
         step_count=int(step_count),
-        active_energy_kcal=float(active_energy),
+        active_energy_kcal=active_energy,
         exercise_minutes=int(exercise_minutes),
         stand_minutes=int(stand_minutes),
         distance_meters=_optional_number(data, "distanceMeters", METRIC_ACTIVITY),
         owner_user_id=owner_user_id,
+        flights_climbed=_optional_int(data, "flightsClimbed", METRIC_ACTIVITY),
+        time_in_daylight_minutes=_optional_number(data, "timeInDaylightMinutes", METRIC_ACTIVITY),
+        walking_hr_avg_bpm=_optional_number(data, "walkingHeartRateAvgBpm", METRIC_ACTIVITY),
+        hr_recovery_1min_bpm=_optional_number(data, "heartRateRecovery1MinBpm", METRIC_ACTIVITY),
+        body_temp_c=_optional_number(data, "bodyTemperatureCelsius", METRIC_ACTIVITY),
+        spo2_pct=_optional_number(data, "oxygenSaturationPct", METRIC_ACTIVITY),
+        breathing_disturbances_per_hr=_optional_number(
+            data, "breathingDisturbancesPerHour", METRIC_ACTIVITY
+        ),
+        walking_speed_mps=_optional_number(data, "walkingSpeedMps", METRIC_ACTIVITY),
+        walking_step_length_m=_optional_number(data, "walkingStepLengthMeters", METRIC_ACTIVITY),
+        walking_asymmetry_pct=_optional_number(data, "walkingAsymmetryPct", METRIC_ACTIVITY),
+        walking_double_support_pct=_optional_number(
+            data, "walkingDoubleSupportPct", METRIC_ACTIVITY
+        ),
+        walking_steadiness_pct=_optional_number(data, "walkingSteadinessPct", METRIC_ACTIVITY),
+        env_audio_db=_optional_number(data, "environmentalAudioDb", METRIC_ACTIVITY),
+        headphone_audio_db=_optional_number(data, "headphoneAudioDb", METRIC_ACTIVITY),
     )
 
 
@@ -1377,6 +1644,73 @@ def parse_profile_record(payload: Any, *, owner_user_id: str | None = None) -> P
     )
 
 
+def _parse_cycle_sample_dates(raw: Any, field: str) -> tuple[str, str]:
+    if not isinstance(raw, dict):
+        raise VaultbeatCryptoError(f"menstrual {field} sample must be a JSON object")
+    start_date = raw.get("startDate")
+    end_date = raw.get("endDate")
+    if not isinstance(start_date, str) or not start_date:
+        raise VaultbeatCryptoError(f"menstrual {field} sample is missing startDate")
+    if not isinstance(end_date, str) or not end_date:
+        raise VaultbeatCryptoError(f"menstrual {field} sample is missing endDate")
+    return start_date, end_date
+
+
+def _parse_cycle_coded_samples(data: dict[str, Any], key: str) -> tuple[CycleCodedSample, ...]:
+    raw_list = data.get(key)
+    if raw_list is None:
+        return ()
+    if not isinstance(raw_list, list):
+        raise VaultbeatCryptoError(f"menstrual payload {key} must be a list")
+    out: list[CycleCodedSample] = []
+    for raw in raw_list:
+        start_date, end_date = _parse_cycle_sample_dates(raw, key)
+        value = raw.get("value")
+        if not isinstance(value, str) or not value:
+            raise VaultbeatCryptoError(f"menstrual {key} sample is missing value")
+        out.append(CycleCodedSample(start_date=start_date, end_date=end_date, value=value))
+    return tuple(out)
+
+
+def _parse_cycle_interval_samples(
+    data: dict[str, Any], key: str
+) -> tuple[CycleIntervalSample, ...]:
+    raw_list = data.get(key)
+    if raw_list is None:
+        return ()
+    if not isinstance(raw_list, list):
+        raise VaultbeatCryptoError(f"menstrual payload {key} must be a list")
+    out: list[CycleIntervalSample] = []
+    for raw in raw_list:
+        start_date, end_date = _parse_cycle_sample_dates(raw, key)
+        out.append(CycleIntervalSample(start_date=start_date, end_date=end_date))
+    return tuple(out)
+
+
+def _parse_sexual_activity_samples(data: dict[str, Any]) -> tuple[SexualActivitySample, ...]:
+    raw_list = data.get("sexualActivity")
+    if raw_list is None:
+        return ()
+    if not isinstance(raw_list, list):
+        raise VaultbeatCryptoError("menstrual payload sexualActivity must be a list")
+    out: list[SexualActivitySample] = []
+    for raw in raw_list:
+        start_date, end_date = _parse_cycle_sample_dates(raw, "sexualActivity")
+        protection = raw.get("protectionUsed")
+        if protection is not None and not isinstance(protection, bool):
+            raise VaultbeatCryptoError(
+                "menstrual sexualActivity sample has non-boolean protectionUsed"
+            )
+        out.append(
+            SexualActivitySample(
+                start_date=start_date,
+                end_date=end_date,
+                protection_used=protection,
+            )
+        )
+    return tuple(out)
+
+
 def parse_menstrual_day(payload: Any, *, owner_user_id: str | None = None) -> MenstrualDay:
     """Decode a decrypted menstrual blob into a typed MenstrualDay (no prediction)."""
 
@@ -1403,6 +1737,14 @@ def parse_menstrual_day(payload: Any, *, owner_user_id: str | None = None) -> Me
         day_start_date=str(data["dayStartDate"]),
         samples=samples,
         owner_user_id=owner_user_id,
+        ovulation_tests=_parse_cycle_coded_samples(data, "ovulationTests"),
+        cervical_mucus=_parse_cycle_coded_samples(data, "cervicalMucus"),
+        intermenstrual_bleeding=_parse_cycle_interval_samples(data, "intermenstrualBleeding"),
+        sexual_activity=_parse_sexual_activity_samples(data),
+        contraceptives=_parse_cycle_coded_samples(data, "contraceptives"),
+        pregnancy_tests=_parse_cycle_coded_samples(data, "pregnancyTests"),
+        progesterone_tests=_parse_cycle_coded_samples(data, "progesteroneTests"),
+        basal_body_temp_c=_optional_number(data, "basalBodyTemperatureCelsius", METRIC_MENSTRUAL),
     )
 
 
@@ -1534,10 +1876,10 @@ def normalize_symptom_type(raw: Any) -> str:
 
     A HealthKit type is matched ignoring case and separators ("abdominal_cramps",
     "Abdominal Cramps", "abdominalcramps" → "abdominalCramps"). Anything else is
-    folded into the same camelCase HealthKit uses ("rectal_bleeding" →
-    "rectalBleeding"). Non-ASCII is refused rather than stored: the type is the
-    join key across months of records, and "便血" today, "便中带血" next week
-    would be two symptoms. The person's own words go in `display_name`.
+    folded into the same camelCase HealthKit uses ("stomach_spasm" →
+    "stomachSpasm"). Non-ASCII is refused rather than stored: the type is the
+    join key across months of records, and localized phrasings would split one
+    symptom across multiple keys. The person's own words go in `display_name`.
     """
 
     if not isinstance(raw, str) or not raw.strip():
@@ -1545,7 +1887,7 @@ def normalize_symptom_type(raw: Any) -> str:
     text = raw.strip()
     if not text.isascii():
         raise VaultbeatArgumentRefusedError(
-            f"symptom_type must be an English token such as 'rectal_bleeding' or "
+            f"symptom_type must be an English token such as 'stomach_spasm' or "
             f"'headache', not {text!r}; put the person's own words in display_name"
         )
     key = re.sub(r"[^a-z0-9]", "", text.lower())
@@ -1631,6 +1973,13 @@ def _version_key(updated_at: str | None, created_at: str | None) -> tuple[int, f
     if parsed is not None:
         return (1, parsed.timestamp(), "")
     return (0, 0.0, raw or "")
+
+
+def _entry_version_rank(
+    updated_at: str | None, created_at: str | None, deleted: bool
+) -> tuple[tuple[int, float, str], int]:
+    """Order entry versions by instant, with tombstones breaking same-second ties."""
+    return (_version_key(updated_at, created_at), 1 if deleted else 0)
 
 
 def _parse_symptom_time(value: str, field: str) -> tuple[datetime | None, date | None]:
@@ -2036,6 +2385,212 @@ def _state_of_mind_entry_payload(
     }
 
 
+def _optional_wire_str(data: dict[str, Any], key: str, metric: str) -> str | None:
+    raw = data.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise VaultbeatCryptoError(f"{metric} payload has non-string {key}")
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def parse_sexual_activity_entry(
+    payload: Any, *, owner_user_id: str | None = None
+) -> SexualActivityRecord:
+    """Decode one decrypted `sexual_activity` blob (live entry or tombstone).
+
+    Wire contract (camelCase, shared with iOS `VaultbeatSexualActivityEntryPayload`):
+    `{entryID, activityType, occurredAt, endDate?, protectionUsed?, protectionType?,
+    durationMinutes?, notes?, source, updatedAt, deleted}`.
+    """
+
+    data = _require_mapping(payload, METRIC_SEXUAL_ACTIVITY)
+    entry_id = _optional_wire_str(data, "entryID", METRIC_SEXUAL_ACTIVITY)
+    if not entry_id:
+        raise VaultbeatCryptoError("sexual_activity entry is missing entryID")
+    activity_type = _optional_wire_str(data, "activityType", METRIC_SEXUAL_ACTIVITY)
+    if activity_type not in SEXUAL_ACTIVITY_TYPES:
+        raise VaultbeatCryptoError(f"sexual_activity entry has unknown activityType {activity_type!r}")
+    occurred_at = _optional_wire_str(data, "occurredAt", METRIC_SEXUAL_ACTIVITY)
+    if not occurred_at or _wire_instant_or_none(occurred_at) is None:
+        raise VaultbeatCryptoError(f"sexual_activity entry has invalid occurredAt {occurred_at!r}")
+    deleted = data.get("deleted", False)
+    if not isinstance(deleted, bool):
+        raise VaultbeatCryptoError("sexual_activity entry has non-boolean deleted flag")
+    end_date = _optional_wire_str(data, "endDate", METRIC_SEXUAL_ACTIVITY)
+    if end_date is not None and _wire_instant_or_none(end_date) is None:
+        raise VaultbeatCryptoError(f"sexual_activity entry has invalid endDate {end_date!r}")
+    protection_used = data.get("protectionUsed")
+    if protection_used is not None and not isinstance(protection_used, bool):
+        raise VaultbeatCryptoError("sexual_activity entry has non-boolean protectionUsed")
+    protection_type = _optional_wire_str(data, "protectionType", METRIC_SEXUAL_ACTIVITY)
+    duration_minutes = _optional_int(data, "durationMinutes", METRIC_SEXUAL_ACTIVITY)
+    if duration_minutes is not None and duration_minutes < 1:
+        raise VaultbeatCryptoError("sexual_activity entry has non-positive durationMinutes")
+    notes = _optional_wire_str(data, "notes", METRIC_SEXUAL_ACTIVITY)
+    source = _optional_wire_str(data, "source", METRIC_SEXUAL_ACTIVITY) or "ai_agent"
+    updated_at = _optional_wire_str(data, "updatedAt", METRIC_SEXUAL_ACTIVITY)
+    return SexualActivityRecord(
+        activity_type=activity_type,
+        occurred_at=occurred_at,
+        source=source,
+        owner_user_id=owner_user_id,
+        entry_id=entry_id,
+        end_date=end_date,
+        protection_used=protection_used,
+        protection_type=protection_type,
+        duration_minutes=duration_minutes,
+        notes=notes,
+        updated_at=updated_at,
+        deleted=deleted,
+    )
+
+
+def _parse_sexual_activity_timestamp(timestamp: Any, now: datetime) -> datetime:
+    """Parse `timestamp` into an aware datetime, or raise `VaultbeatArgumentRefusedError`."""
+
+    if timestamp is None:
+        return now
+    if not isinstance(timestamp, str):
+        raise VaultbeatArgumentRefusedError("timestamp must be an ISO 8601 string")
+    text = timestamp.strip()
+    if not text:
+        return now
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        try:
+            bare_day = date.fromisoformat(text)
+        except ValueError as error:
+            raise VaultbeatArgumentRefusedError(
+                f"timestamp {timestamp!r} is not a real calendar day"
+            ) from error
+        if bare_day > now.astimezone().date():
+            raise VaultbeatArgumentRefusedError("timestamp is in the future")
+        noon = datetime(bare_day.year, bare_day.month, bare_day.day, 12).astimezone()
+        return min(noon, now)
+    if "-" not in text or ("T" not in text and "t" not in text and " " not in text):
+        raise VaultbeatArgumentRefusedError(
+            "timestamp must be ISO 8601 such as '2026-12-06T22:30:00Z' or "
+            f"'2026-12-06T22:30:00+08:00' (or 'YYYY-MM-DD'), got {timestamp!r}"
+        )
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError as error:
+        raise VaultbeatArgumentRefusedError(
+            "timestamp must be ISO 8601 such as '2026-12-06T22:30:00Z' or "
+            f"'2026-12-06T22:30:00+08:00' (or 'YYYY-MM-DD'), got {timestamp!r}"
+        ) from error
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    if parsed > now + timedelta(minutes=5):
+        raise VaultbeatArgumentRefusedError("timestamp is in the future")
+    return parsed
+
+
+def _validate_sexual_activity_duration(duration_minutes: Any) -> int | None:
+    if duration_minutes is None:
+        return None
+    if isinstance(duration_minutes, bool) or not isinstance(duration_minutes, (int, float)):
+        raise VaultbeatArgumentRefusedError(
+            f"duration_minutes must be a positive integer (1..{_SEXUAL_ACTIVITY_DURATION_MAX})"
+        )
+    if isinstance(duration_minutes, float) and (
+        not math.isfinite(duration_minutes) or not duration_minutes.is_integer()
+    ):
+        raise VaultbeatArgumentRefusedError(
+            f"duration_minutes must be a finite integer (1..{_SEXUAL_ACTIVITY_DURATION_MAX})"
+        )
+    mins = int(duration_minutes)
+    if mins < 1 or mins > _SEXUAL_ACTIVITY_DURATION_MAX:
+        raise VaultbeatArgumentRefusedError(
+            f"duration_minutes must be between 1 and {_SEXUAL_ACTIVITY_DURATION_MAX}, got {mins}"
+        )
+    return mins
+
+
+def _validate_sexual_activity_fields(
+    *,
+    activity_type: Any,
+    timestamp: Any,
+    protection_used: Any,
+    protection_type: Any,
+    duration_minutes: Any,
+    notes: Any,
+    now: datetime,
+) -> dict[str, Any]:
+    """Validate and normalize sexual activity fields into the pinned camelCase wire shape."""
+
+    if not isinstance(activity_type, str) or activity_type.strip().lower() not in SEXUAL_ACTIVITY_TYPES:
+        raise VaultbeatArgumentRefusedError(
+            f"activity_type must be one of {', '.join(SEXUAL_ACTIVITY_TYPES)}, got {activity_type!r}"
+        )
+    kind = activity_type.strip().lower()
+    occurred_dt = _parse_sexual_activity_timestamp(timestamp, now)
+    if protection_used is not None and not isinstance(protection_used, bool):
+        raise VaultbeatArgumentRefusedError("protection_used must be a boolean or null")
+    prot_type: str | None = None
+    if protection_type is not None:
+        if not isinstance(protection_type, str):
+            raise VaultbeatArgumentRefusedError(
+                f"protection_type must be one of {', '.join(SEXUAL_ACTIVITY_PROTECTION_TYPES)}"
+            )
+        candidate = protection_type.strip().lower()
+        if candidate not in SEXUAL_ACTIVITY_PROTECTION_TYPES:
+            raise VaultbeatArgumentRefusedError(
+                f"protection_type must be one of {', '.join(SEXUAL_ACTIVITY_PROTECTION_TYPES)}, "
+                f"got {protection_type!r}"
+            )
+        prot_type = candidate
+    prot_used: bool | None = protection_used
+    if prot_used is False and prot_type is not None and prot_type != "none":
+        raise VaultbeatArgumentRefusedError(
+            f"protection_used=false conflicts with protection_type={prot_type!r}"
+        )
+    if prot_used is True and prot_type == "none":
+        raise VaultbeatArgumentRefusedError(
+            "protection_used=true conflicts with protection_type='none'"
+        )
+    if prot_used is None and prot_type is not None:
+        prot_used = prot_type != "none"
+    mins = _validate_sexual_activity_duration(duration_minutes)
+    end_iso = _symptom_wire_instant(occurred_dt + timedelta(minutes=mins)) if mins is not None else None
+    clean_notes = _bounded_text(notes, "notes", _SEXUAL_ACTIVITY_NOTES_MAX)
+    return {
+        "activityType": kind,
+        "occurredAt": _symptom_wire_instant(occurred_dt),
+        "endDate": end_iso,
+        "protectionUsed": prot_used,
+        "protectionType": prot_type,
+        "durationMinutes": mins,
+        "notes": clean_notes,
+    }
+
+
+def _sexual_activity_entry_payload(
+    entry_id: str,
+    fields: dict[str, Any],
+    *,
+    updated_at: str,
+    source: str = "ai_agent",
+    deleted: bool = False,
+) -> dict[str, Any]:
+    """Pinned 11-key camelCase JSON payload shared with iOS `VaultbeatSexualActivityEntryPayload`."""
+
+    return {
+        "entryID": entry_id,
+        "activityType": fields["activityType"],
+        "occurredAt": fields["occurredAt"],
+        "endDate": fields.get("endDate"),
+        "protectionUsed": fields.get("protectionUsed"),
+        "protectionType": fields.get("protectionType"),
+        "durationMinutes": fields.get("durationMinutes"),
+        "notes": fields.get("notes"),
+        "source": source,
+        "updatedAt": updated_at,
+        "deleted": deleted,
+    }
+
+
 def parse_note(payload: Any, *, owner_user_id: str | None = None) -> NoteRecord:
     """Decode a decrypted note blob into a typed NoteRecord.
 
@@ -2137,11 +2692,10 @@ def _split_same_day_copies(
     Both writers keep one session per local day — the app's store is keyed by
     day and `log_strength_entry` reuses the day's entry id — so two entry ids
     on one day only arise when a writer mints an id for a day whose other
-    entry it has not seen yet. Measured 2026-10-03 (release gate G3): an
-    agent's 02:37 write held one exercise; the phone, not having pulled it,
-    started its own entry for that day at 02:57 holding the same exercise and
-    more. Both blobs are real rows, so the read returned both: the day counted
-    as two sessions and its 1872 kg lat pulldown was summed twice.
+    entry it has not seen yet. For example, an agent write may hold one
+    exercise while the phone, not having pulled it yet, starts its own entry
+    for that day holding the same exercise plus more. Both blobs are real rows,
+    so reading both would double-count the session and its exercise volume.
 
     A session is dropped from the totals only when EVERY exercise in it —
     name and every set — already appears in a session of the same person and
@@ -2239,7 +2793,7 @@ def parse_food(payload: Any, *, owner_user_id: str | None = None) -> FoodRecord:
     {entryID, date, meals: [{name?, timeOfDay?, items: [{food, portion?, note?}]}], note?,
     createdAt, updatedAt}. A non-empty meals list is required; per-item
     portion/note and per-meal name/timeOfDay are all optional (the recording
-    friction we're minimizing is real — you can just write down "香蕉" and
+    friction we're minimizing is real — you can just write down "banana" and
     have the AI figure out kcal later).
     """
 
@@ -2357,7 +2911,7 @@ def _parse_iso8601(value: str) -> datetime:
 #: A blob id `mcp-write-{kind}` accepts — the ids this server mints itself
 #: (`new_entry_blob_id`, `body_day_blob_id`; `BLOB_ID_SHAPES` in mcpWrite.ts).
 _WRITTEN_BLOB_ID = re.compile(
-    r"(?:strength|food|note|symptom|state_of_mind)-[0-9a-f]{32}|body-[0-9]{1,12}(?:-u[0-9a-f]{8})?"
+    r"(?:strength|food|note|symptom|state_of_mind|sexual_activity)-[0-9a-f]{32}|body-[0-9]{1,12}(?:-u[0-9a-f]{8})?"
 )
 
 
@@ -2442,6 +2996,80 @@ def _recheck_error_lines(lines: list[str]) -> list[str]:
         # separator was written here whole and is kept.
         checked.append(f"{_safe_row_id(head)}{sep}{tail}" if sep else line)
     return checked
+
+
+def _identity_fingerprint(config: LocalServerConfig) -> str:
+    """One-way fingerprint of this server's local decryption keypair.
+
+    Changes whenever either key changes so previously undecryptable blobs are
+    automatically evicted and re-tried without persisting raw secret material.
+    """
+    priv_digest = hashlib.sha256(config.private_key_base64.encode("utf-8")).hexdigest()
+    return hashlib.sha256(f"{config.public_key_base64}:{priv_digest}".encode()).hexdigest()[:32]
+
+
+def _extract_catalog_xmins(catalog: list[dict[str, Any]]) -> dict[str, str]:
+    """Build `{blob_id: xmin}` with strict digit validation so JSON `null` never becomes `'None'`."""
+    result: dict[str, str] = {}
+    for row in catalog:
+        blob_id = row.get("blob_id")
+        if not blob_id:
+            continue
+        valid = parse_valid_xmin(row.get("xmin"))
+        result[str(blob_id)] = valid if valid is not None else ""
+    return result
+
+
+def _plan_incremental_sync(
+    catalog_xmins: dict[str, str],
+    prev_records: list[dict[str, Any]],
+    prev_xmins: dict[str, str],
+    prev_undecryptable_xmins: dict[str, str],
+    prev_undecryptable_errors: dict[str, str],
+    prev_undecryptable_reported_at: dict[str, float],
+    *,
+    now: float,
+    undecryptable_ttl_seconds: float = UNDECRYPTABLE_RETRY_TTL_SECONDS,
+) -> tuple[set[str], list[str], list[dict[str, Any]], list[str]]:
+    """Partition `catalog_xmins` into reusable decrypted rows, fresh unchanged
+    undecryptable blobs to skip, and `blob_id`s that must be fetched."""
+    prev_record_ids = {
+        str(row.get("blob_id", "")) for row in prev_records if row.get("blob_id")
+    }
+    keep = {
+        blob_id
+        for blob_id, xmin in catalog_xmins.items()
+        if xmin.isdigit() and prev_xmins.get(blob_id) == xmin and blob_id in prev_record_ids
+    }
+    keep_undecryptable = {
+        blob_id
+        for blob_id, xmin in catalog_xmins.items()
+        if blob_id not in keep
+        and xmin.isdigit()
+        and prev_undecryptable_xmins.get(blob_id) == xmin
+        and blob_id in prev_undecryptable_errors
+        and is_undecryptable_entry_fresh(
+            blob_id,
+            prev_undecryptable_reported_at,
+            now=now,
+            ttl_seconds=undecryptable_ttl_seconds,
+        )
+    }
+    needed = [
+        blob_id
+        for blob_id in catalog_xmins
+        if blob_id not in keep and blob_id not in keep_undecryptable
+    ]
+    reusable_records = [
+        row for row in prev_records if str(row.get("blob_id", "")) in keep
+    ]
+    reusable_errors = _recheck_error_lines(
+        [
+            prev_undecryptable_errors[blob_id]
+            for blob_id in sorted(keep_undecryptable)
+        ]
+    )
+    return keep_undecryptable, needed, reusable_records, reusable_errors
 
 
 def _bound_uuid(value: str | None) -> str | None:
@@ -2558,15 +3186,63 @@ def _cut_newest_by_with_span(
     return ordered[:limit], len(items), oldest
 
 
-def _attach_errors(summary: dict[str, Any], errors: list[str]) -> dict[str, Any]:
-    """Standard error reporting: the raw list plus, when non-empty, a note that
-    explains what an error means so callers stop treating two stale-key blobs
-    as a broken dataset (2026-07-23 client feedback)."""
+#: Maximum sample error lines included verbatim on any tool result.
+#: Without a cap, thousands of stale-key blobs (e.g. >3,000 DEK mismatches in
+#: `hrv_hourly`) exceed the 60 KB MCP output limit even at `limit=1` and brick
+#: read tools such as `get_intraday`.
+_MAX_RETURNED_ERRORS = 20
+_MAX_ERROR_REASONS = 20
 
-    summary["errors"] = errors
-    if errors:
-        summary["errors_note"] = _ERRORS_NOTE
+
+def _error_reason_bucket(line: str) -> str:
+    """Collapse an error line into a bounded-cardinality reason label."""
+    text = line.strip()
+    if text.startswith("unsupported_metric:"):
+        return "unsupported_metric"
+    rest = text.split(": ", 1)[1] if ": " in text else text
+    match = re.match(r"^([a-z0-9_]+)\s*\(([^():]+)(?::.*)?\)", rest, re.IGNORECASE)
+    if match:
+        return f"{match.group(1)} ({match.group(2).strip()})"
+    return rest[:64] or "unknown"
+
+
+def _attach_errors(summary: dict[str, Any], errors: list[str]) -> dict[str, Any]:
+    """Standard bounded error reporting: up to `_MAX_RETURNED_ERRORS` sample
+    strings plus `errors_total`, `errors_by_reason`, and `errors_note` when
+    non-empty so thousands of undecryptable blobs can never brick a read tool."""
+
+    if not errors:
+        summary["errors"] = []
+        return summary
+
+    summary["errors"] = list(errors[:_MAX_RETURNED_ERRORS])
+    summary["errors_total"] = len(errors)
+    reason_counts = Counter(_error_reason_bucket(line) for line in errors)
+    by_reason = dict(reason_counts.most_common(_MAX_ERROR_REASONS))
+    overflow = len(errors) - sum(by_reason.values())
+    if overflow > 0:
+        by_reason["other"] = by_reason.get("other", 0) + overflow
+    summary["errors_by_reason"] = by_reason
+    if len(errors) > _MAX_RETURNED_ERRORS:
+        summary["errors_truncated"] = True
+        summary["errors_omitted"] = len(errors) - _MAX_RETURNED_ERRORS
+    summary["errors_note"] = _ERRORS_NOTE
     return summary
+
+
+def _propagate_errors(target: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    """Copy bounded error metadata from an already-summarised upstream dict."""
+    target["errors"] = list(source.get("errors") or [])
+    for key in (
+        "errors_total",
+        "errors_by_reason",
+        "errors_truncated",
+        "errors_omitted",
+        "errors_note",
+    ):
+        if key in source:
+            target[key] = source[key]
+    return target
 
 
 #: An `owner` value starting with this selects everyone EXCEPT the id after it.
@@ -2589,10 +3265,14 @@ def _select_owner(records: list[Any], owner: str | None) -> list[Any]:
     # error: "me" would read as empty and `partner=true` would hand back the
     # user's own rows labelled as the partner's.
     if owner.startswith(NOT_OWNER_MARK):
-        me = owner[len(NOT_OWNER_MARK):].lower()
+        me = owner[len(NOT_OWNER_MARK):].strip().lower()
+        if not me:
+            return []
         return [r for r in records if r.owner_user_id and not r.owner_user_id.lower().startswith(me)]
-    owner = owner.lower()
-    return [r for r in records if r.owner_user_id and r.owner_user_id.lower().startswith(owner)]
+    owner_clean = owner.strip().lower()
+    if not owner_clean:
+        return []
+    return [r for r in records if r.owner_user_id and r.owner_user_id.lower().startswith(owner_clean)]
 
 
 def _attach_owner_guard(
@@ -2603,9 +3283,9 @@ def _attach_owner_guard(
     This server holds BOTH partners' envelopes, so an unfiltered query blends
     two people's records and every aggregate (average weight, per-day sleep
     selection, weekly rate…) becomes a meaningless blend — e.g. `average_kg`
-    once came out 53.79 from an ~82 kg owner and a ~40 kg partner
-    (2026-07-23). Kept additive (a warning, not a hard error) for
-    backward compatibility with deliberate both-people queries.
+    once came out 62.5 from a 70 kg person and a 55 kg partner. Kept additive
+    (a warning, not a hard error) for backward compatibility with deliberate
+    both-people queries.
     """
 
     if owner:
@@ -2646,11 +3326,10 @@ _COVERAGE_DATE_KEYS = ("local_date", "day", "date")
 # "day" and sleep's `daily_summary` under "date" have no `local_date` at all, so
 # for those it is the only handling there is.)
 #
-# ⚠️ Removing it is INVISIBLE from Shanghai and from Lisbon — verified by
-# deleting it and running the suite under three zones: Asia/Shanghai and
-# Europe/Lisbon stay green, America/New_York fails three tests. Both zones this
-# household will ever develop in are non-negative, so the guard test below pins
-# a negative one explicitly instead of trusting the machine it runs on.
+# ⚠️ Removing it is INVISIBLE in UTC+0 and positive-offset timezones — verified
+# by deleting it and running the suite under three zones: UTC+0 and UTC+8 stay
+# green, while America/New_York fails three tests. The guard test pins a
+# negative offset explicitly instead of trusting the host timezone.
 _BARE_DAY_LENGTH = 10
 
 #: Rides on EVERY read result, so its length is paid on every call — it was
@@ -2689,11 +3368,11 @@ _COVERAGE_NOTE = (
 _SERIES_NOTE = (
     "`days` selects the newest N calendar days THAT HAVE DATA for this series, not "
     "the last N days on the calendar — for a metric the Watch samples occasionally, "
-    "30 days of data can span half a year. Read `span_days` beside `n_days` to see "
-    "which you got. Days with no reading are skipped, never filled in and never read "
-    "as zero. Where a day holds several samples they are averaged, and "
-    "`rows_consumed` is how many rows that took. These numbers are arithmetic only: "
-    "no threshold, band, grade or verdict is implied by any of them."
+    "30 days of data can span half a year. Read `coverage.span_days` beside "
+    "`coverage.days_covered` to see which you got. Days with no reading are skipped, "
+    "never filled in and never read as zero. Where a day holds several samples they "
+    "are averaged, and `rows_consumed` is how many rows that took. These numbers are "
+    "arithmetic only: no threshold, band, grade or verdict is implied by any of them."
 )
 
 
@@ -2927,34 +3606,43 @@ def _metric_entry(
     ):
         bucket_rows[-1]["clipped_by_window"] = True
     # The other end has the same problem and hits far more often: the NEWEST
-    # bucket is usually the current week / month, still running. Measured on
-    # the owner's account 2026-09-23 (a Wednesday): "weekly steps, sum" put
-    # 2 days into this week's bucket and printed 10,433 beside last week's
-    # 42,107 — a collapse that is only the calendar.
+    # bucket is usually the current week / month, still running. For example,
+    # mid-week a "weekly steps, sum" bucket holds only 2 days beside the prior
+    # week's full 7 days — a drop that is only the calendar.
     if bucket_rows and bucket_rows[0]["last_day"] >= today:
         bucket_rows[0]["period_in_progress"] = True
     if not points:
-        entry["hint"] = _EMPTY_METRIC_HINT
+        if (
+            (since or until)
+            and isinstance(coverage, dict)
+            and (coverage.get("total_available") or 0) > 0
+        ):
+            oldest = coverage.get("oldest_available")
+            entry["hint"] = (
+                f"Nothing in the window you asked for, but this account does have "
+                f"`{spec.name}` data outside it"
+                + (f" (records start on {oldest})" if oldest else "")
+                + ". Move or widen `since` / `until`; an empty window is not a missing series."
+            )
+        else:
+            entry["hint"] = _EMPTY_METRIC_HINT
     return entry
 
 
-#: Attached when a PARTNER read comes back empty. The likeliest cause is not a
-#: missing measurement at all: partners share per data type, and only some types
-#: can reach this server at all. The list is an iOS fact, checked against the
-#: sync executors' `mcpPolicy` (2026-09-23): sleep, water and body go to the
-#: partner's AI by default (`.allVisible`); cycle, symptoms and notes only when
-#: the partner flips that type's "share with partner's AI" switch; every other
-#: kind is `.ownDevicesOnly` and never leaves their own devices. It said "sleep,
-#: cycle, water and weight" until 0.9.0 — which made an empty `get_symptoms` or
-#: `get_notes(partner=true)` read as "cannot be shared" when it can.
+#: Attached when a PARTNER read comes back empty. Kept deliberately structural
+#: rather than enumerating shareable kinds: hardcoding a fixed list + "everything
+#: else is never shared" rotted twice (0.9.0 missed symptoms/notes, and #149
+#: widened partner sharing to wrist temp and vitals), blaming the partner's
+#: toggles when the real cause can be an older partner iOS app, an inactive
+#: sharing toggle, or unrecorded data (Invariant 57).
 PARTNER_EMPTY_HINT = (
-    "Nothing of your partner's came back for this. Partner data reaches this "
-    "server only for the types they share, and only on a paired account: sleep, "
-    "water and weight (including body composition) are shared by default; cycle, "
-    "Apple Health symptoms, states of mind (moods) and notes only if your partner "
-    "turned on sharing them with your AI in their own Vaultbeat app; everything else — including "
-    "symptoms they reported themselves — is never shared. Treat this as "
-    "'not shared', never as 'they did not do it'."
+    "Nothing of your partner's came back for this. Whether a data type reaches "
+    "this server for a partner depends on an active pairing, your partner's "
+    "sharing toggles in their Vaultbeat app, their iOS app version (newer shared "
+    "data types require a recent iOS release on their phone), and whether the "
+    "data was recorded and synced. Do not assume a toggle is off or that they "
+    "did not record it - call `vaultbeat_doctor` to check partner sharing state "
+    "and iOS app versions first."
 )
 
 
@@ -2964,8 +3652,8 @@ def _mixed_owner_refusal(spec: Any, raw: dict[str, Any], owner: str | None) -> d
     The read tools could get away with a WARNING on a blended result because
     their rows still carried `owner_user_id` — an agent could split them. This
     layer collapses each day to one number first, so after bucketing the two
-    people are physically inseparable: an 82 kg day and a 40 kg day come out as
-    one 61 kg day that nobody weighed. A number that was true of neither person
+    people are physically inseparable: a 70 kg day and a 55 kg day come out as
+    one 62.5 kg day that nobody weighed. A number that was true of neither person
     must not be produced, so it is refused before it exists.
     """
 
@@ -2984,6 +3672,73 @@ def _mixed_owner_refusal(spec: Any, raw: dict[str, Any], owner: str | None) -> d
             "default to 'you' — re-pair from the Vaultbeat app to fix that."
         ),
     }
+
+
+def _attach_correlate_exclusions(
+    result: dict[str, Any],
+    *,
+    a_points: dict[str, float],
+    a_raw: dict[str, Any],
+    spec_a: Any,
+    a_partial: str | None,
+    a_windows: list[tuple[str | None, str | None]] | None,
+    b_points_orig: dict[str, float],
+    b_raw: dict[str, Any],
+    spec_b: Any,
+    b_partial: str | None,
+    b_windows: list[tuple[str | None, str | None]] | None,
+) -> None:
+    """Attach exclusions from BOTH correlated series (including non-today flags)."""
+    dropped_a = _exclusions_in_window(a_raw, spec_a, a_points, a_windows)
+    if a_partial is not None:
+        dropped_a.append({"day": a_partial, "reason": "partial_today"})
+    dropped_b = _exclusions_in_window(b_raw, spec_b, b_points_orig, b_windows)
+    if b_partial is not None:
+        dropped_b.append({"day": b_partial, "reason": "partial_today"})
+    combined: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for series_name, entries in ((spec_a.name, dropped_a), (spec_b.name, dropped_b)):
+        for entry in entries:
+            key = (str(entry.get("day", "")), str(entry.get("reason", "")), series_name)
+            if key in seen:
+                continue
+            seen.add(key)
+            combined.append({**entry, "series": series_name})
+    if combined:
+        combined.sort(key=lambda e: (str(e.get("day", "")), str(e.get("series", ""))), reverse=True)
+        result["excluded_days"] = combined
+
+
+def _attach_correlate_sources(
+    result: dict[str, Any],
+    *,
+    shared_a: dict[str, float],
+    a_raw: dict[str, Any],
+    spec_a: Any,
+    shared_b: dict[str, float],
+    b_raw: dict[str, Any],
+    spec_b: Any,
+) -> None:
+    """Attach multi-source metadata when EITHER correlated series spans >1 source."""
+
+    def _multi_sources(points: dict[str, float], raw: dict[str, Any]) -> list[dict[str, Any]] | None:
+        rows = raw.get("nights") if isinstance(raw, dict) else None
+        if not isinstance(rows, list) or not rows or "source" not in rows[0]:
+            return None
+        summary = _source_summary([r for r in rows if r.get("local_date") in points])
+        return summary if len(summary) > 1 else None
+
+    sa = _multi_sources(shared_a, a_raw)
+    sb = _multi_sources(shared_b, b_raw)
+    if sa and sb and sa != sb:
+        result["sources"] = {spec_a.name: sa, spec_b.name: sb}
+        result["source_note"] = SLEEP_SOURCE_NOTE
+    elif sa:
+        result["sources"] = sa
+        result["source_note"] = SLEEP_SOURCE_NOTE
+    elif sb:
+        result["sources"] = sb
+        result["source_note"] = SLEEP_SOURCE_NOTE
 
 
 def _attach_series_exclusions(
@@ -3016,10 +3771,9 @@ def _fetch_was_cut(summary: dict[str, Any], spec: Any, limit: int) -> bool:
     is right for the kinds that return one row per unit of `limit`, and wrong
     for basal energy: its `limit` counts HOURLY samples while its `daily` array
     holds DAYS, so 30 samples come back as 2 rows, "2 < 30" reads as "history
-    ended", and a 7-day request answered with one day (found on the owner's
-    real account 2026-09-23, through `get_metric`; the trend tool had the same
-    short window all along). The row count stays as the fallback for a reader
-    that does not say.
+    ended", and a 7-day request answered with one day (for example on basal
+    energy through `get_metric`; the trend tool had the same short window all
+    along). The row count stays as the fallback for a reader that does not say.
     """
 
     said = (summary.get("coverage") or {}).get("more_available")
@@ -3069,7 +3823,12 @@ def _attach_series_coverage(
     exists to expose, reintroduced one level up.
     """
 
-    source_coverage = (source or {}).get("coverage") or {}
+    series_coverage = (source or {}).get("_series_coverage")
+    source_coverage = (
+        series_coverage
+        if isinstance(series_coverage, dict)
+        else ((source or {}).get("coverage") or {})
+    )
     return _attach_coverage(
         result,
         rows=[{"local_date": day} for day in sorted(points)],
@@ -3077,7 +3836,7 @@ def _attach_series_coverage(
         unit="days",
         total_available=source_coverage.get("total_available"),
         oldest_raw=source_coverage.get("oldest_available"),
-        # Inherited with the count: the reader's unit, not this layer's days.
+        # Inherited with the count: the series' or reader's unit, not blindly overwritten.
         total_unit=source_coverage.get("total_available_unit") or source_coverage.get("requested_unit"),
     )
 
@@ -3372,7 +4131,7 @@ def _resolve_note(supplied: str | None, existing: Any) -> str | None:
 
     Before 2026-07-28 every writer did `note.strip() if isinstance(note, str)
     and note.strip() else None`, so any call that did not re-send the note
-    silently destroyed it — 07-27's session lost `'腿日 + 腹肌'` that way. The
+    silently destroyed it — an early strength session lost its `'Leg day + core'` note that way. The
     surrounding writes are whole-day replacements, which makes the omission
     especially easy: you resend the data you care about and the note evaporates.
     """
@@ -3505,7 +4264,7 @@ def _cycle_starts(days: list[MenstrualDay]) -> list[datetime]:
         {
             _parse_iso8601(day.day_start_date)
             for day in days
-            if any(sample.flow != "none" for sample in day.samples)
+            if any(sample.flow in _BLEEDING_LEVELS for sample in day.samples)
         }
     )
     if not bleeding_days:
@@ -3526,10 +4285,10 @@ _CYCLE_STATISTICS_WINDOW = 12  # most-recent gaps considered (~1 year of rhythm)
 _MIN_GAPS_FOR_VARIABILITY = 3  # below this a spread estimate is noise
 
 # Biphasic-shift ovulation detection — MUST stay logic-identical to Swift's
-# VaultbeatWristTemperatureOvulationDetector. Wrist temp is `.ownDevicesOnly`, so
-# this server only ever holds the OWNER's deltas — the function fires when the
-# same person tracks both cycle and wrist temperature here (gender-neutral:
-# whoever tracks, benefits). Threshold awaits real-cycle calibration.
+# VaultbeatWristTemperatureOvulationDetector. Both partners can share wrist
+# temperature alongside cycle data (#149), so calibration matches readings strictly
+# to the cycle's own owner (gender-neutral: whoever tracks both, benefits).
+# Threshold awaits real-cycle calibration.
 _OVULATION_BASELINE_POINTS = 6
 _OVULATION_SUSTAINED_POINTS = 3
 _OVULATION_SUSTAINED_MAX_SPAN_DAYS = 4
@@ -3635,12 +4394,16 @@ def _normalize_strength_exercises(exercises: Any) -> list[dict[str, Any]]:
             reps = one_set.get("reps")
             if weight is None or reps is None:
                 raise VaultbeatArgumentRefusedError(f"exercise {name!r} has a set missing weight/reps")
+            if isinstance(weight, bool) or isinstance(reps, bool):
+                raise VaultbeatArgumentRefusedError(f"exercise {name!r} has a non-numeric weight/reps")
             try:
                 weight_kg = float(weight)
+                if isinstance(reps, float) and (not math.isfinite(reps) or not reps.is_integer()):
+                    raise ValueError("non-integer reps")
                 rep_count = int(reps)
-            except (TypeError, ValueError) as error:
+            except (TypeError, ValueError, OverflowError) as error:
                 raise VaultbeatArgumentRefusedError(f"exercise {name!r} has a non-numeric weight/reps") from error
-            if weight_kg < 0 or rep_count <= 0:
+            if not math.isfinite(weight_kg) or weight_kg < 0 or rep_count <= 0:
                 raise VaultbeatArgumentRefusedError(f"exercise {name!r} has an invalid weight/reps")
             sets_out.append({"weightKg": weight_kg, "reps": rep_count})
 
@@ -3651,7 +4414,7 @@ def _normalize_strength_exercises(exercises: Any) -> list[dict[str, Any]]:
 # Optional structured nutrition on a food item: wire key (camelCase, matching
 # every other wire field) plus the snake_case aliases an agent will naturally
 # type. Values are kcal / grams. Recording stays optional — friction-free "just
-# log 香蕉" still works — but when the agent DOES estimate at logging time the
+# log banana" still works — but when the agent DOES estimate at logging time the
 # numbers persist instead of living only in free-text portion strings that every
 # later session re-parses inconsistently (2026-07-23 client feedback). iOS-safe:
 # Swift's Codable ignores unknown keys; an iOS edit of the same day re-encodes
@@ -3772,7 +4535,7 @@ def _normalize_food_meals(meals: Any) -> list[dict[str, Any]]:
     kcal?, proteinGrams?, fatGrams?, carbGrams?}], note?}]`.
     `name` (breakfast/lunch/…) and `timeOfDay` (HH:MM) are optional; `items` is
     required non-empty; per-item `food` is required; `portion` is a free-text
-    (e.g. "1 根" / "300g" / "小份") because tight units would kill entry speed
+    (e.g. "1 medium" / "300g" / "small bowl") because tight units would kill entry speed
     for the marginal analytical value — the AI can normalize on read. The
     nutrition fields are optional numbers (see _FOOD_NUTRITION_KEYS); anything
     NOT in the allow-list is dropped, so numbers passed under an unknown key
@@ -3956,8 +4719,8 @@ def _source_label(source_id: str) -> str:
     was registered under, and re-pairing or restoring a Watch mints a new one.
     Until 2026-09-24 it was kept as `apple-xxxx`, and one Watch re-paired around
     2025-10-01 showed up as "two Apple devices" — an invented change of
-    instrument, the exact misreading this label exists to prevent (owner:
-    「apple设备a和b是一个啊」; the two ids' stage shares matched to the point).
+    instrument, the exact misreading this label exists to prevent (the two
+    ids came from the same physical Watch and their stage shares matched).
     The question this answers is "same algorithm or not", and Apple is one.
     Anything else is an app's bundle id, named by its last meaningful component.
     """
@@ -4073,14 +4836,37 @@ def _parse_day_range(since: str | None, until: str | None) -> tuple[str | None, 
     return out[0], out[1], None
 
 
-def _parse_period(value: str, name: str) -> tuple[str | None, str | None, dict[str, Any] | None]:
-    """"YYYY-MM-DD..YYYY-MM-DD" (either end may be empty) → (since, until, error)."""
+def _validate_positive_int(
+    value: Any, name: str, *, allow_none: bool = True
+) -> dict[str, Any] | None:
+    """Validate `limit` / `limit_days` / `day_limit` / `days` (>= 1, non-bool)."""
+    if value is None and allow_none:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return {
+            "error": f"invalid_{name}",
+            "requested": value,
+            "message": f"`{name}` must be an integer of at least 1.",
+        }
+    return None
 
-    if ".." not in value:
+
+def _parse_period(value: str, name: str) -> tuple[str | None, str | None, dict[str, Any] | None]:
+    """"YYYY-MM-DD..YYYY-MM-DD" (either end may be empty, but not both) → (since, until, error)."""
+
+    if not isinstance(value, str) or ".." not in value:
         return None, None, {"error": f"invalid_{name}", "requested": value,
                             "message": f'Pass `{name}` as "YYYY-MM-DD..YYYY-MM-DD".'}
     left, right = value.split("..", 1)
-    return _parse_day_range(left.strip() or None, right.strip() or None)
+    left_clean = left.strip() or None
+    right_clean = right.strip() or None
+    if left_clean is None and right_clean is None:
+        return None, None, {
+            "error": f"invalid_{name}",
+            "requested": value,
+            "message": f'Pass at least one date bound in `{name}`, e.g. "2026-08-01..2026-08-31" or "2026-09-01..".',
+        }
+    return _parse_day_range(left_clean, right_clean)
 
 
 def _apply_range_coverage(
@@ -4199,21 +4985,17 @@ def _sessions_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 # A main sleep that began at or after 08:00 ON THE DAY IT ENDED never reached
 # into the night: a daytime nap, or an evening one that ended before midnight.
-# Until 2026-10-03 the window closed at 18:00, so an 18:28-20:03 nap that was
-# the only sleep recorded that day became the "bedtime" of 2025-11-13 and pulled
-# that month's average to ~02:52, the latest of the year (release gate G1). No
-# upper bound is needed: a real night that starts in the evening ends on the
-# NEXT day, so its bedtime is negative here.
+# Closing the window at 18:00 previously let an evening nap that was the only
+# sleep recorded that day become that day's "bedtime" and skew monthly bedtime
+# averages. No upper bound is needed: a real night that starts in the evening
+# ends on the NEXT day, so its bedtime is negative here.
 _DAYTIME_START_MIN = 8 * 60
 
 # A main sleep shorter than this with no stage breakdown is flagged
 # `short_unstaged`. Apple does not stage a short sleep, so the record is a nap
 # or the part of a night the Watch caught (taken off to charge, battery out) —
-# and the two look the same. Read off both accounts on 2026-10-03: every one of
-# the owner's 18 stage-less Watch nights was 69-178 min against 1 of 302 staged
-# ones under 180; the partner's were 61-177 (8 of 10) against a shortest staged
-# night of 179. Averaged in as nights they pulled the owner's mean sleep down
-# by about a quarter of an hour (release gate G6 on #9).
+# and the two look the same. Excluding stage-less sleeps under 180 minutes
+# keeps short fragments and naps from dragging down nightly sleep averages.
 _SHORT_UNSTAGED_MAX_MIN = 180
 
 
@@ -4410,6 +5192,22 @@ def _weekday(day: Any) -> str | None:
         return None
 
 
+def _reproductive_counts(days: list[MenstrualDay]) -> dict[str, int]:
+    """Non-zero per-category day counts for optional reproductive/cycle tracking fields."""
+
+    counts = {
+        "ovulation_test_days": sum(1 for d in days if d.ovulation_tests),
+        "cervical_mucus_days": sum(1 for d in days if d.cervical_mucus),
+        "intermenstrual_bleeding_days": sum(1 for d in days if d.intermenstrual_bleeding),
+        "sexual_activity_days": sum(1 for d in days if d.sexual_activity),
+        "contraceptive_days": sum(1 for d in days if d.contraceptives),
+        "pregnancy_test_days": sum(1 for d in days if d.pregnancy_tests),
+        "progesterone_test_days": sum(1 for d in days if d.progesterone_tests),
+        "basal_body_temp_days": sum(1 for d in days if d.basal_body_temp_c is not None),
+    }
+    return {key: count for key, count in counts.items() if count > 0}
+
+
 def summarize_menstrual_cycle(
     days: list[MenstrualDay],
     wrist_readings: list[tuple[datetime, float]] | None = None,
@@ -4445,6 +5243,9 @@ def summarize_menstrual_cycle(
         "prediction_calibrated_by_ovulation": False,
         "prediction_note": None,
     }
+    repro_counts = _reproductive_counts(ordered)
+    if repro_counts:
+        payload["reproductive_counts"] = repro_counts
 
     starts = _cycle_starts(days)
     if len(starts) < 2:
@@ -4637,6 +5438,107 @@ def summarize_state_of_mind(records: list[StateOfMindRecord]) -> dict[str, Any]:
     }
 
 
+def _sexual_activity_from_menstrual_days(
+    menstrual_records: list[DecryptedRecord], errors: list[str]
+) -> tuple[list[SexualActivityRecord], list[DecryptedRecord]]:
+    """Extract deduplicated HealthKit `sexualActivity` samples from `menstrual` blobs."""
+
+    seen: set[tuple[str, str, str, bool | None]] = set()
+    samples: list[SexualActivityRecord] = []
+    contributing: list[DecryptedRecord] = []
+    for record in menstrual_records:
+        try:
+            day = parse_menstrual_day(record.payload, owner_user_id=record.owner_user_id)
+        except (KeyError, TypeError, VaultbeatCryptoError, ValueError) as error:
+            errors.append(f"{record.envelope_id}: parse_failed ({type(error).__name__}: {error})")
+            continue
+        if not day.sexual_activity:
+            continue
+        contributing.append(record)
+        owner_key = (day.owner_user_id or "").lower()
+        for sample in day.sexual_activity:
+            dedup_key = (owner_key, sample.start_date, sample.end_date, sample.protection_used)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            start_dt = _wire_instant_or_none(sample.start_date)
+            end_dt = _wire_instant_or_none(sample.end_date)
+            duration: int | None = None
+            if start_dt is not None and end_dt is not None and end_dt > start_dt:
+                minutes = round((end_dt - start_dt).total_seconds() / 60.0)
+                if 1 <= minutes <= _SEXUAL_ACTIVITY_DURATION_MAX:
+                    duration = int(minutes)
+            samples.append(
+                SexualActivityRecord(
+                    activity_type="intercourse",
+                    occurred_at=sample.start_date,
+                    end_date=sample.end_date,
+                    protection_used=sample.protection_used,
+                    duration_minutes=duration,
+                    source="apple_health",
+                    owner_user_id=day.owner_user_id,
+                )
+            )
+    return samples, contributing
+
+
+def _dedup_sexual_activity_records(
+    ai_entries: list[SexualActivityRecord],
+    hk_samples: list[SexualActivityRecord],
+) -> list[SexualActivityRecord]:
+    """Merge AI/app entries with HealthKit samples, dropping HealthKit duplicates within +/-2h
+    of a same-owner live `intercourse` entry so written-back records are never double-counted."""
+
+    ai_intercourse_times: dict[str, list[datetime]] = {}
+    for entry in ai_entries:
+        if entry.activity_type != "intercourse" or entry.deleted:
+            continue
+        occurred = _wire_instant_or_none(entry.occurred_at)
+        if occurred is not None:
+            ai_intercourse_times.setdefault((entry.owner_user_id or "").lower(), []).append(occurred)
+
+    kept_hk: list[SexualActivityRecord] = []
+    for sample in hk_samples:
+        sample_dt = _wire_instant_or_none(sample.occurred_at)
+        owner_times = ai_intercourse_times.get((sample.owner_user_id or "").lower(), ())
+        if sample_dt is not None and any(
+            abs((sample_dt - ai_dt).total_seconds()) <= _SEXUAL_ACTIVITY_DEDUP_SECONDS
+            for ai_dt in owner_times
+        ):
+            continue
+        kept_hk.append(sample)
+    return list(ai_entries) + kept_hk
+
+
+def summarize_sexual_activity(
+    records: list[SexualActivityRecord], *, activity_type_filter: str = "all"
+) -> dict[str, Any]:
+    """Order sexual activity records newest first and compute honest aggregates."""
+
+    ordered = sorted(records, key=lambda r: r.sort_key(), reverse=True)
+    intercourse_rows = [r for r in ordered if r.activity_type == "intercourse"]
+    masturbation_count = sum(1 for r in ordered if r.activity_type == "masturbation")
+    prot_used = sum(1 for r in intercourse_rows if r.protection_used is True)
+    prot_not_used = sum(1 for r in intercourse_rows if r.protection_used is False)
+    prot_unknown = sum(1 for r in intercourse_rows if r.protection_used is None)
+    prot_known = prot_used + prot_not_used
+    prot_rate = round(100.0 * prot_used / prot_known, 1) if prot_known > 0 else None
+    return {
+        "sensitive": True,
+        "activity_type_filter": activity_type_filter,
+        "entries": [r.to_dict() for r in ordered],
+        "entry_count": len(ordered),
+        "intercourse_count": len(intercourse_rows),
+        "masturbation_count": masturbation_count,
+        "protection_used_count": prot_used,
+        "protection_not_used_count": prot_not_used,
+        "protection_unknown_count": prot_unknown,
+        "protection_rate_pct": prot_rate,
+        "from_ai": sum(1 for r in ordered if r.source != "apple_health"),
+        "from_apple_health": sum(1 for r in ordered if r.source == "apple_health"),
+    }
+
+
 def _demo_write_refusal(tool: str) -> dict[str, Any]:
     """The answer every `log_*` gives while demo mode is on.
 
@@ -4735,6 +5637,38 @@ class VaultbeatLocalService:
         # a bound call has run; never set in demo mode (demo returns before
         # require_bound).
         self._last_bound_trial_ends_at: str | None = None
+        # Pooled HTTP clients per api_base_url (#160 #4) so consecutive and
+        # concurrent reads reuse TLS/keep-alive sockets instead of re-handshaking.
+        self._clients_by_base_url: dict[str, VaultbeatCloudClient] = {}
+        # Debounce `last_sync_at` config rewrites (#160): concurrent per-kind
+        # syncs (e.g. 12x in `series_overview`) otherwise churn Keychain reads
+        # and atomic config.json rewrites back to back.
+        self._last_sync_at_written_monotonic: float | None = None
+
+    _LAST_SYNC_AT_DEBOUNCE_SECONDS: ClassVar[float] = 60.0
+
+    def _maybe_record_last_sync(self, config: LocalServerConfig) -> None:
+        now_mono = time.monotonic()
+        if (
+            config.last_sync_at is not None
+            and self._last_sync_at_written_monotonic is not None
+            and (now_mono - self._last_sync_at_written_monotonic) < self._LAST_SYNC_AT_DEBOUNCE_SECONDS
+        ):
+            return
+        previous = self._last_sync_at_written_monotonic
+        self._last_sync_at_written_monotonic = now_mono
+        try:
+            self.store.update(last_sync_at=now_iso())
+        except Exception:
+            self._last_sync_at_written_monotonic = previous
+            raise
+
+    async def aclose(self) -> None:
+        """Close any pooled HTTP clients owned by this service."""
+        clients = list(self._clients_by_base_url.values())
+        self._clients_by_base_url.clear()
+        for client in clients:
+            await client.aclose()
 
     @property
     def cache(self) -> LocalRecordCache:
@@ -4820,8 +5754,9 @@ class VaultbeatLocalService:
                 "since then is not visible here, and the cloud enforces the real "
                 "entitlement on every request. If it is about to expire, tell the "
                 "user now rather than letting the first notice be a refusal; "
-                "expiry deletes nothing, and Pro in the app (Settings → "
-                "Membership) restores access with no re-pairing."
+                "nothing on the user's iPhone is deleted (encrypted cloud copies "
+                "follow the retention policy at https://vaultbeat.app/privacy), and "
+                f"Pro in the app ({MEMBERSHIP}) restores access with no re-pairing."
             )
             return block
         block["note"] = (
@@ -4830,7 +5765,9 @@ class VaultbeatLocalService:
             "update: if reads are working, this account has active access (for "
             "example Pro was purchased, which this machine cannot see); if they "
             "fail with a trial-expired message, that message carries the current "
-            "state and the fix. Nothing is deleted either way."
+            "state and the fix. Nothing on the user's iPhone is deleted either "
+            "way (encrypted cloud copies follow the retention policy at "
+            "https://vaultbeat.app/privacy)."
         )
         return block
 
@@ -4857,7 +5794,9 @@ class VaultbeatLocalService:
             "recorded when this Vaultbeat server paired ends within the next "
             f"day ({self._last_bound_trial_ends_at}). After that, reads return "
             "a trial-expired refusal until Pro is active in the Vaultbeat iOS "
-            "app (Settings → Membership) — nothing gets deleted. This is a "
+            f"app ({MEMBERSHIP}) — nothing on the user's iPhone is deleted "
+            "(encrypted cloud copies follow the retention policy at "
+            "https://vaultbeat.app/privacy). This is a "
             "pairing-time snapshot: if Pro was already purchased since, ignore "
             "this note."
         )
@@ -4878,7 +5817,7 @@ class VaultbeatLocalService:
         # said nothing about it. The cloud's token_hash was never touched, so
         # the credential was only ever destroyed on THIS side, by the very
         # command a user runs to repair things. That is Invariant 54 (a), and it
-        # is how fino ended up holding an all-NULL config while the server still
+        # is how a paired machine ended up holding an all-NULL config while the server still
         # had four live rows for it.
         #
         # Replacement now happens in poll_once, at the one moment a REPLACEMENT
@@ -4976,6 +5915,7 @@ class VaultbeatLocalService:
                 **({"last_sync_at": None} if landed_on_new_identity else {}),
             )
             if landed_on_new_identity:
+                self._last_sync_at_written_monotonic = None
                 # Cached plaintext is keyed by server_id, but a stale file for
                 # an identity this machine no longer holds is plaintext health
                 # data with no reader — clear it. Re-binding to the SAME id
@@ -5196,8 +6136,13 @@ class VaultbeatLocalService:
         # This fetch's place among every fetch of its kind, in any process
         # sharing this pairing (`LocalRecordCache.save`, review V5).
         fetch_started = time.time()
+        identity_fp = _identity_fingerprint(config)
         if not fresh:
-            cached = self.cache.load(server_id=server_id, metric_type=metric_type)
+            cached = self.cache.load(
+                server_id=server_id,
+                metric_type=metric_type,
+                identity_fingerprint=identity_fp,
+            )
             if cached is not None:
                 cached_records, cached_errors = cached
                 cached_errors = _recheck_error_lines(cached_errors)
@@ -5228,8 +6173,13 @@ class VaultbeatLocalService:
         envelope_rows: list[dict[str, Any]] | None = None
         reusable_records: list[dict[str, Any]] = []
         reusable_errors: list[str] = []
+        keep_undecryptable: set[str] = set()
+        prev_undecryptable_errors: dict[str, str] = {}
+        prev_undecryptable_reported_at: dict[str, float] = {}
         server_digest: dict[str, Any] | None = None
         catalog_xmins: dict[str, str] = {}
+        incremental_needed: set[str] | None = None
+        cold_catalog_fetched = False
 
         # Capability probe, not defensive clutter: CloudClientProtocol declares
         # the catalog trio optional, so a client object that predates it (an
@@ -5242,12 +6192,24 @@ class VaultbeatLocalService:
 
         persisted = self.cache.load_persisted(server_id=server_id, metric_type=metric_type)
         if supports_catalog and persisted is not None:
-            prev_records, prev_errors, prev_digest, prev_xmins = persisted
+            prev_records = persisted.records
+            prev_errors = persisted.errors
+            prev_digest = persisted.digest
+            prev_xmins = persisted.blob_xmins
+            key_changed = (
+                persisted.identity_fingerprint is not None
+                and persisted.identity_fingerprint != identity_fp
+            )
+            prev_undecryptable_xmins = {} if key_changed else persisted.undecryptable_xmins
+            prev_undecryptable_errors = {} if key_changed else persisted.undecryptable_errors
+            prev_undecryptable_reported_at = (
+                {} if key_changed else persisted.undecryptable_reported_at
+            )
             try:
                 server_digest, legacy_envelopes = await client.sync_digest(
                     server_token, metric_type=metric_type
                 )
-            except VaultbeatUnsupportedMetricError:
+            except (VaultbeatUnsupportedMetricError, VaultbeatTrialExpiredError):
                 raise
             except VaultbeatCloudError:
                 # Digest is an optimization; a failure here must not fail the
@@ -5259,58 +6221,100 @@ class VaultbeatLocalService:
                 # it twice — that response IS the data.
                 envelope_rows = legacy_envelopes
             elif server_digest is not None and prev_digest is not None:
-                if server_digest == prev_digest:
-                    # Nothing changed. Zero further bytes.
+                has_expired_undecryptable = any(
+                    bid not in prev_undecryptable_errors
+                    or not is_undecryptable_entry_fresh(
+                        bid, prev_undecryptable_reported_at, now=fetch_started
+                    )
+                    for bid in prev_undecryptable_xmins
+                )
+                if (
+                    server_digest == prev_digest
+                    and not key_changed
+                    and not has_expired_undecryptable
+                ):
+                    # Nothing changed. Zero further bytes — refresh TTL via tiny
+                    # sidecar instead of rewriting the multi-MB JSON (#160 #5).
                     records = [DecryptedRecord.from_dict(row) for row in prev_records]
-                    prev_errors = _recheck_error_lines(prev_errors)
+                    rechecked_errors = _recheck_error_lines(prev_errors)
                     if self._is_newest_fetch(metric_type, generation):
-                        self.cache.save(
-                            prev_records,
-                            server_id=server_id,
-                            metric_type=metric_type,
-                            errors=prev_errors,
-                            digest=prev_digest,
-                            blob_xmins=prev_xmins,
-                            started_at=fetch_started,
-                        )
-                    self.store.update(last_sync_at=now_iso())
+                        if rechecked_errors != prev_errors:
+                            self.cache.save(
+                                prev_records,
+                                server_id=server_id,
+                                metric_type=metric_type,
+                                errors=rechecked_errors,
+                                digest=prev_digest,
+                                blob_xmins=prev_xmins,
+                                undecryptable_xmins=prev_undecryptable_xmins,
+                                undecryptable_errors=prev_undecryptable_errors,
+                                undecryptable_reported_at=prev_undecryptable_reported_at,
+                                identity_fingerprint=identity_fp,
+                                started_at=fetch_started,
+                            )
+                        else:
+                            self.cache.touch_fresh(
+                                server_id=server_id,
+                                metric_type=metric_type,
+                                started_at=fetch_started,
+                            )
+                    self._maybe_record_last_sync(config)
                     if limit is not None:
                         records = records[:limit]
-                    return records, prev_errors
+                    return records, rechecked_errors
 
                 catalog = await client.sync_catalog(server_token, metric_type=metric_type)
                 if catalog is not None:
-                    catalog_xmins = {
-                        str(row.get("blob_id", "")): str(row.get("xmin", ""))
-                        for row in catalog
-                        if row.get("blob_id")
-                    }
-                    # Rows whose version differs, or that we have never seen.
-                    # A row missing from the catalog was deleted server-side and
-                    # is simply not carried forward — that is the delete path.
-                    needed = [
-                        blob_id
-                        for blob_id, xmin in catalog_xmins.items()
-                        if prev_xmins.get(blob_id) != xmin
-                    ]
-                    keep = {
-                        blob_id
-                        for blob_id, xmin in catalog_xmins.items()
-                        if prev_xmins.get(blob_id) == xmin
-                    }
-                    reusable_records = [
-                        row for row in prev_records if str(row.get("blob_id", "")) in keep
-                    ]
-                    # Errors belong to rows we are re-fetching, so they are
-                    # recomputed below rather than carried over — keeping them
-                    # would report a failure that may have just been repaired.
-                    reusable_errors = []
-                    envelope_rows = await client.sync_blobs(
-                        server_token, blob_ids=needed, metric_type=metric_type
+                    catalog_xmins = _extract_catalog_xmins(catalog)
+                    # Derive digest from the catalog we actually diffed against,
+                    # not the earlier `sync_digest` snapshot (closes ABA drift if
+                    # a blob landed between `sync_digest` and `sync_catalog`).
+                    server_digest = self._digest_from_catalog(catalog_xmins)
+                    # Skip unchanged decrypted rows AND fresh unchanged
+                    # known-undecryptable rows (at the exact same xmin and local
+                    # private key, within the 48h retry TTL) so broken envelopes
+                    # do not trigger refetch storms while still re-reporting
+                    # before Postgres's 7-day ticket GC deletes them.
+                    (
+                        keep_undecryptable,
+                        needed,
+                        reusable_records,
+                        reusable_errors,
+                    ) = _plan_incremental_sync(
+                        catalog_xmins,
+                        prev_records,
+                        prev_xmins,
+                        prev_undecryptable_xmins,
+                        prev_undecryptable_errors,
+                        prev_undecryptable_reported_at,
+                        now=fetch_started,
+                    )
+                    incremental_needed = set(needed)
+                    envelope_rows = (
+                        await client.sync_blobs(
+                            server_token, blob_ids=needed, metric_type=metric_type
+                        )
+                        if needed
+                        else []
                     )
 
         try:
             if envelope_rows is None:
+                # Cold-cache / full-fetch path: pull the catalog BEFORE `sync()`
+                # so any blob uploaded or updated while `sync()` is in flight is
+                # NOT baked into the cached digest / xmins without its payload
+                # (preventing permanent hiding even on `fresh=True`).
+                if supports_catalog and not catalog_xmins:
+                    try:
+                        catalog = await client.sync_catalog(server_token, metric_type=metric_type)
+                    except (VaultbeatUnsupportedMetricError, VaultbeatTrialExpiredError):
+                        raise
+                    except VaultbeatCloudError:
+                        catalog = None
+                    if catalog is not None:
+                        cold_catalog_fetched = True
+                        catalog_xmins = _extract_catalog_xmins(catalog)
+                        server_digest = self._digest_from_catalog(catalog_xmins)
                 envelope_rows = await client.sync(server_token, metric_type=metric_type)
         except VaultbeatUnsupportedMetricError:
             # Version skew: this MCP server knows a kind the deployed edge
@@ -5334,38 +6338,54 @@ class VaultbeatLocalService:
         # VaultbeatCryptoError also covers "not for me" (rotated key, unfinished
         # rebind), which must never trigger a report — see Invariant 34.
         undecryptable: list[dict[str, str]] = []
+        dek_mismatch_blob_ids: set[str] = set()
+        failed_blob_errors: dict[str, str] = {}
+        fetched_blob_ids: set[str] = set()
 
         for row in envelope_rows:
+            row_blob = row.get("encrypted_sleep_blobs")
+            if isinstance(row_blob, list):
+                row_blob = row_blob[0] if row_blob else None
+            row_kind = (row_blob.get("metric_type") or METRIC_SLEEP) if isinstance(row_blob, dict) else METRIC_SLEEP
+            row_blob_id = str(row.get("blob_id", ""))
+            matches_requested_kind = metric_type is None or row_kind == metric_type
+            if row_blob_id and matches_requested_kind:
+                fetched_blob_ids.add(row_blob_id)
             try:
                 records.append(self._decrypt_row(row, config))
             except VaultbeatDekMismatchError as error:
-                blob = row.get("encrypted_sleep_blobs")
-                if isinstance(blob, list):
-                    blob = blob[0] if blob else None
-                blob_id = str(row.get("blob_id", "")) if isinstance(blob, dict) else ""
+                blob = row_blob
+                blob_id = row_blob_id if isinstance(blob, dict) else ""
                 kind = blob.get("metric_type") if isinstance(blob, dict) else None
                 if blob_id and isinstance(kind, str) and kind in KNOWN_METRIC_TYPES:
                     undecryptable.append({"blob_id": blob_id, "metric_type": kind})
+                    dek_mismatch_blob_ids.add(blob_id)
                 envelope_id = _safe_row_id(row.get("id", "<unknown>"))
-                errors.append(f"{envelope_id}: decrypt_failed ({type(error).__name__})")
+                error_line = f"{envelope_id}: decrypt_failed ({type(error).__name__})"
+                errors.append(error_line)
+                if row_blob_id and matches_requested_kind:
+                    failed_blob_errors[row_blob_id] = error_line
             except (KeyError, TypeError, VaultbeatCryptoError, ValueError) as error:
                 envelope_id = _safe_row_id(row.get("id", "<unknown>"))
                 # Stage-tagged so a consumer can tell "sealed with a stale key /
                 # corrupt ciphertext" apart from the parse_failed entries the
                 # per-metric decoders append (2026-07-23 client feedback: a bare
                 # exception name gave no clue whether the error mattered).
-                errors.append(f"{envelope_id}: decrypt_failed ({type(error).__name__})")
+                error_line = f"{envelope_id}: decrypt_failed ({type(error).__name__})"
+                errors.append(error_line)
+                if row_blob_id and matches_requested_kind:
+                    failed_blob_errors[row_blob_id] = error_line
 
+        report_succeeded = True
         if undecryptable:
             # Best-effort: a failed report must never surface as a read
-            # failure. Nothing is lost by swallowing it here — the same blob
-            # gets another chance to be reported on the next call that reaches
-            # it (the cloud side upserts on blob_id, so repeat reports just
-            # refresh reported_at).
+            # failure. When reporting fails we do NOT freeze those DEK-mismatch
+            # blobs into `undecryptable_xmins`, so a later read retries the report.
             try:
                 await self._client(config).report_decrypt_failures(server_token, items=undecryptable)
             except Exception as exc:  # noqa: BLE001 - a report must never surface as a read failure
-                _LOG.debug("report_decrypt_failures failed, will retry on a later read: %r", exc)
+                report_succeeded = False
+                _LOG.warning("report_decrypt_failures failed, will retry on a later read: %r", exc)
 
         if metric_type is not None:
             # Defensive filter: also correct against pre-metric_type edge deploys.
@@ -5385,26 +6405,58 @@ class VaultbeatLocalService:
                 by_blob[str(row.get("blob_id", ""))] = row
             record_dicts = sorted(by_blob.values(), key=lambda r: str(r.get("blob_id", "")))
             records = [DecryptedRecord.from_dict(row) for row in record_dicts]
+        if reusable_errors:
             errors = reusable_errors + errors
 
-        # Came through the full-fetch path, so there is no catalog yet. Pull one
-        # (43 KB measured, once) and derive the digest FROM IT rather than asking
-        # the server separately: same response, so the stored digest and the
-        # stored per-row versions cannot disagree with each other. Without this
-        # the next read would have a digest to compare but no per-row versions to
-        # diff against, and would re-download everything to learn what changed.
-        if supports_catalog and not catalog_xmins:
-            try:
-                catalog = await client.sync_catalog(server_token, metric_type=metric_type)
-            except VaultbeatCloudError:
-                catalog = None
-            if catalog is not None:
+        # Reconcile catalog metadata against what actually came back so we never
+        # store a `server_digest` that disagrees with the cached records (prevents
+        # hiding concurrent inserts/updates or ABA-resurrecting deleted blobs).
+        if cold_catalog_fetched:
+            catalog_ids = set(catalog_xmins)
+            if fetched_blob_ids != catalog_ids:
                 catalog_xmins = {
-                    str(row.get("blob_id", "")): str(row.get("xmin", ""))
-                    for row in catalog
-                    if row.get("blob_id")
+                    bid: xmin for bid, xmin in catalog_xmins.items() if bid in fetched_blob_ids
                 }
-                server_digest = self._digest_from_catalog(catalog_xmins)
+                server_digest = None
+        elif incremental_needed is not None and not incremental_needed.issubset(fetched_blob_ids):
+            present_ids = (
+                {str(r.get("blob_id", "")) for r in reusable_records}
+                | keep_undecryptable
+                | fetched_blob_ids
+            )
+            catalog_xmins = {
+                bid: xmin for bid, xmin in catalog_xmins.items() if bid in present_ids
+            }
+            server_digest = None
+
+        next_undecryptable_xmins: dict[str, str] = {
+            bid: catalog_xmins[bid]
+            for bid in keep_undecryptable
+            if bid in catalog_xmins and catalog_xmins[bid].isdigit()
+        }
+        next_undecryptable_errors: dict[str, str] = {
+            bid: _recheck_error_lines([prev_undecryptable_errors[bid]])[0]
+            for bid in keep_undecryptable
+            if bid in next_undecryptable_xmins and bid in prev_undecryptable_errors
+        }
+        next_undecryptable_reported_at: dict[str, float] = {
+            bid: prev_undecryptable_reported_at[bid]
+            for bid in keep_undecryptable
+            if bid in next_undecryptable_xmins and bid in prev_undecryptable_reported_at
+        }
+        decrypted_ids = {r.blob_id for r in records}
+        for bid, err_line in failed_blob_errors.items():
+            if bid in decrypted_ids:
+                continue
+            if bid in dek_mismatch_blob_ids and not report_succeeded:
+                continue
+            valid_xmin = parse_valid_xmin(catalog_xmins.get(bid))
+            if valid_xmin is not None:
+                next_undecryptable_xmins[bid] = valid_xmin
+                next_undecryptable_errors[bid] = err_line
+                next_undecryptable_reported_at[bid] = fetch_started
+        if not report_succeeded and dek_mismatch_blob_ids:
+            server_digest = None
 
         if self._is_newest_fetch(metric_type, generation):
             self.cache.save(
@@ -5414,9 +6466,13 @@ class VaultbeatLocalService:
                 errors=errors,
                 digest=server_digest,
                 blob_xmins=catalog_xmins,
+                undecryptable_xmins=next_undecryptable_xmins,
+                undecryptable_errors=next_undecryptable_errors,
+                undecryptable_reported_at=next_undecryptable_reported_at,
+                identity_fingerprint=identity_fp,
                 started_at=fetch_started,
             )
-        self.store.update(last_sync_at=now_iso())
+        self._maybe_record_last_sync(config)
         if limit is not None:
             records = records[:limit]
         return records, errors
@@ -5569,6 +6625,8 @@ class VaultbeatLocalService:
 
         since, until, bad = _parse_day_range(since, until)
         if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
             return bad
         records, errors = await self._records_for_metric(METRIC_SLEEP, limit=None, fresh=fresh)
         if owner:
@@ -5779,6 +6837,7 @@ class VaultbeatLocalService:
 
                 all_nights.append({
                     "envelope_id": record.envelope_id,
+                    "owner_user_id": record.owner_user_id,
                     "local_date": local_date,
                     "bedtime": _to_local_short(session.get("bedtime", ""), zone),
                     "wake_time": _to_local_short(session.get("wakeTime", ""), zone),
@@ -5836,9 +6895,10 @@ class VaultbeatLocalService:
             except (KeyError, TypeError, VaultbeatCryptoError, ValueError) as error:
                 errors.append(f"{record.envelope_id}: parse_failed ({type(error).__name__}: {error})")
 
-        by_date: dict[str, list[dict[str, Any]]] = {}
+        by_date: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for n in all_nights:
-            by_date.setdefault(n["local_date"], []).append(n)
+            owner_key = (str(n.get("owner_user_id") or "").lower()) if owner is None else ""
+            by_date.setdefault((n["local_date"], owner_key), []).append(n)
 
         result_nights: list[dict[str, Any]] = []
         for day_key in sorted(by_date.keys(), reverse=True):
@@ -5851,10 +6911,9 @@ class VaultbeatLocalService:
                   if n.get("bedtime") else 0),
             ))
             # Other MEASURED sleep that day that does not overlap the main one:
-            # a nap, or the second half of a broken night. Until 2026-09-24
-            # only the main session survived, so 18 of 323 real days lost a
-            # real sleep (a 12:26-13:48 nap, a night split 01:42-02:54 +
-            # 05:52-10:23). A candidate that OVERLAPS a kept one is the same
+            # a nap, or the second half of a broken night. Keeping only the
+            # primary session previously dropped genuine naps and split-night
+            # segments. A candidate that OVERLAPS a kept one is the same
             # sleep written by another source, never a second sleep.
             kept = [best]
             others: list[dict[str, Any]] = []
@@ -5910,8 +6969,13 @@ class VaultbeatLocalService:
         return _attach_owner_guard(summary, records, owner)
 
     async def sleep_nights(
-        self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False,
+        self,
+        *,
+        limit: int | None = None,
+        owner: str | None = None,
+        fresh: bool = False,
         since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, Any]:
         """Every night as one flat row: timing, stages, continuity, vitals.
 
@@ -5922,19 +6986,28 @@ class VaultbeatLocalService:
         nights fits in one read this way, which is the whole point.
         """
 
+        since, until, bad = _parse_day_range(since, until)
+        if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         detail = await self.sleep_detail_records(limit=None, owner=owner, fresh=fresh)
         rows = [sleep_night_row(n) for n in detail.get("nights", [])]
         avail = len(rows)
         oldest = rows[-1]["local_date"] if rows else None
-        if since:
+        if since or until:
             # A calendar bound, filtered BEFORE coverage so the block describes
             # the rows actually returned. `more_available` then correctly says
             # older nights exist beyond `since`.
-            rows = [r for r in rows if str(r.get("local_date") or "") >= since]
-        # GitHub #87: `get_sleep_nights` takes `since` and `limit` too, and the
-        # cut lives here rather than in `sleep_detail_records` (which was read
-        # unfiltered above). Without this pair a limit that hid nights inside
-        # the window was invisible.
+            rows = [
+                r for r in rows
+                if (since is None or str(r.get("local_date") or "") >= since)
+                and (until is None or str(r.get("local_date") or "") <= until)
+            ]
+        # GitHub #87: `get_sleep_nights` takes `since`/`until` and `limit` too,
+        # and the cut lives here rather than in `sleep_detail_records` (which
+        # was read unfiltered above). Without this pair a limit that hid nights
+        # inside the window was invisible.
         window_rows = len(rows)
         if limit is not None:
             rows = rows[:limit]
@@ -5948,10 +7021,9 @@ class VaultbeatLocalService:
         # `sleep_nights` previously never called this: `since` was applied but
         # the response carried no `range`, so the window itself was invisible.
         _apply_range_coverage(
-            summary, since, None, window_rows=window_rows, returned_rows=len(rows)
+            summary, since, until, window_rows=window_rows, returned_rows=len(rows)
         )
-        errors = list(detail.get("errors") or [])
-        _attach_errors(summary, errors)
+        _propagate_errors(summary, detail)
         for key in ("mixed_owners", "owner_user_id_prefixes", "warning"):
             if key in detail:
                 summary[key] = detail[key]
@@ -5960,6 +7032,8 @@ class VaultbeatLocalService:
     async def water_intake_summary(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
         """Return recent daily water intake plus the computed average over the window."""
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_WATER, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -5995,6 +7069,8 @@ class VaultbeatLocalService:
         so without it the goal-distance is reported as None rather than assumed.
         """
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_BODY, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6005,10 +7081,8 @@ class VaultbeatLocalService:
             except (KeyError, TypeError, VaultbeatCryptoError, ValueError) as error:
                 errors.append(f"{record.envelope_id}: parse_failed ({type(error).__name__}: {error})")
         # Business-time sort before the cut (see activity_summary's comment).
-        # 2026-07-27: reproduced on live data — get_weight_trend(limit=10,
-        # owner="a1a1") silently dropped the real 2026-07-21 weigh-in (83.0 kg)
-        # while keeping the older 07-10 one, because the created_at cut landed
-        # before the parse.
+        # Cutting by created_at before parsing silently drops a newer weigh-in
+        # whenever a backfill batch landed more recently than the latest entry.
         days.sort(key=lambda d: d.day_start_date, reverse=True)
         _avail, _oldest = len(days), (days[-1].day_start_date if days else None)
         if limit is not None:
@@ -6029,6 +7103,8 @@ class VaultbeatLocalService:
         up. The data is sensitive — it stays on-device and is never re-exported.
         """
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_MENSTRUAL, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6060,8 +7136,14 @@ class VaultbeatLocalService:
         wrist_readings = await self._wrist_readings_for_owner(menstrual_owners, errors, fresh=fresh)
         summary = summarize_menstrual_cycle(days, wrist_readings=wrist_readings)
         if limit is not None:
+            sliced = days[:limit]
             summary["days"] = summary["days"][:limit]
             summary["day_count"] = len(summary["days"])
+            repro_counts = _reproductive_counts(sliced)
+            if repro_counts:
+                summary["reproductive_counts"] = repro_counts
+            else:
+                summary.pop("reproductive_counts", None)
         _attach_coverage(summary, rows=summary["days"], requested=limit, unit="days", total_available=_avail, oldest_raw=_oldest)
         _attach_errors(summary, errors)
         return _attach_owner_guard(summary, records, owner)
@@ -6071,23 +7153,23 @@ class VaultbeatLocalService:
     ) -> list[tuple[datetime, float]] | None:
         """Wrist-temp readings for ovulation calibration — SAME OWNER only.
 
-        Wrist temp is `.ownDevicesOnly`, so this server only ever holds the
-        owner's deltas; the menstrual blobs may belong to the partner (shared
-        cycle). Calibration is only honest when the cycle and the temperatures
-        come from the same body: exactly one menstrual owner, and it must also
-        own the wrist blobs. Any ambiguity (no owner metadata yet, mixed
+        Both partners can share wrist temperature alongside cycle data (#149),
+        so this server may hold deltas for both people. Calibration is only
+        honest when the cycle and the temperatures come from the same body:
+        exactly one menstrual owner, matched case-insensitively to that owner's
+        wrist blobs without letting the other person's newer uploads push them
+        past a pre-filter cap. Any ambiguity (no owner metadata yet, mixed
         owners) → None, and the prediction stays statistical.
         """
 
         if len(menstrual_owners) != 1:
             return None
         cycle_owner = next(iter(menstrual_owners))
-        records, wrist_errors = await self._records_for_metric(METRIC_WRIST_TEMP, limit=120, fresh=fresh)
+        records, wrist_errors = await self._records_for_metric(METRIC_WRIST_TEMP, limit=None, fresh=fresh)
         errors.extend(wrist_errors)
+        records = _select_owner(records, cycle_owner)
         readings: list[tuple[datetime, float]] = []
         for record in records:
-            if record.owner_user_id != cycle_owner:
-                continue
             try:
                 parsed = parse_wrist_temp_record(record.payload, owner_user_id=record.owner_user_id)
                 readings.append((_parse_iso8601(parsed.date), parsed.temperature_delta_celsius))
@@ -6096,8 +7178,10 @@ class VaultbeatLocalService:
         return readings or None
 
     async def activity_summary(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
-        """Return recent daily activity ring data (steps, energy, exercise, stand, distance)."""
+        """Return recent daily activity rings plus extended vitals, mobility, audio, and daylight."""
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_ACTIVITY, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6123,6 +7207,8 @@ class VaultbeatLocalService:
     async def resting_hr_records(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
         """Return recent resting heart rate samples."""
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_RESTING_HR, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6154,6 +7240,8 @@ class VaultbeatLocalService:
     async def workout_records(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
         """Return recent workout sessions."""
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_WORKOUT, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6181,6 +7269,8 @@ class VaultbeatLocalService:
     async def mindfulness_summary(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
         """Return recent daily mindfulness data (session count and total minutes)."""
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_MINDFULNESS, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6205,9 +7295,22 @@ class VaultbeatLocalService:
         _attach_errors(summary, errors)
         return _attach_owner_guard(summary, records, owner)
 
-    async def hrv_records(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
+    async def hrv_records(
+        self,
+        *,
+        limit: int | None = None,
+        owner: str | None = None,
+        fresh: bool = False,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> dict[str, Any]:
         """Return recent HRV (SDNN) samples."""
 
+        since, until, bad = _parse_day_range(since, until)
+        if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_HRV, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6220,6 +7323,14 @@ class VaultbeatLocalService:
         # Business-time sort before the cut (see activity_summary's comment).
         hrv_list.sort(key=lambda r: r.date, reverse=True)
         _avail, _oldest = len(hrv_list), (hrv_list[-1].date if hrv_list else None)
+        if since or until:
+            hrv_list = [
+                r for r in hrv_list
+                if (day := _local_date_fields(r.date).get("local_date") or r.date[:10])
+                and (since is None or day >= since)
+                and (until is None or day <= until)
+            ]
+        window_rows = len(hrv_list)
         if limit is not None:
             hrv_list = hrv_list[:limit]
         sdnns = [r.sdnn_ms for r in hrv_list]
@@ -6233,10 +7344,19 @@ class VaultbeatLocalService:
         # 30 days are the same number of digits, and `limit` counts samples, so a
         # 100-sample read can be a single night.
         _attach_coverage(summary, rows=summary["records"], requested=limit, unit="samples", total_available=_avail, oldest_raw=_oldest)
+        _apply_range_coverage(summary, since, until, window_rows=window_rows, returned_rows=len(hrv_list))
         _attach_errors(summary, errors)
         return _attach_owner_guard(summary, records, owner)
 
-    async def hrv_hourly_records(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
+    async def hrv_hourly_records(
+        self,
+        *,
+        limit: int | None = None,
+        owner: str | None = None,
+        fresh: bool = False,
+        since: str | None = None,
+        until: str | None = None,
+    ) -> dict[str, Any]:
         """Return recent hourly-averaged HRV (SDNN) buckets.
 
         Companion aggregate view of raw HRV — same underlying SDNN
@@ -6259,6 +7379,11 @@ class VaultbeatLocalService:
         pointed out the window mismatch).
         """
 
+        since, until, bad = _parse_day_range(since, until)
+        if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_HRV_HOURLY, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6271,6 +7396,14 @@ class VaultbeatLocalService:
         # Business-time sort before the cut (see activity_summary's comment).
         buckets.sort(key=lambda b: b.date, reverse=True)
         _avail, _oldest = len(buckets), (buckets[-1].date if buckets else None)
+        if since or until:
+            buckets = [
+                b for b in buckets
+                if (day := _local_date_fields(b.date).get("local_date") or b.date[:10])
+                and (since is None or day >= since)
+                and (until is None or day <= until)
+            ]
+        window_rows = len(buckets)
         if limit is not None:
             buckets = buckets[:limit]
         # Sample-weighted average so a hour with 12 samples counts more than
@@ -6291,12 +7424,15 @@ class VaultbeatLocalService:
             total_available=_avail,
             oldest_raw=_oldest,
         )
+        _apply_range_coverage(summary, since, until, window_rows=window_rows, returned_rows=len(buckets))
         _attach_errors(summary, errors)
         return _attach_owner_guard(summary, records, owner)
 
     async def wrist_temp_records(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
         """Return recent sleeping wrist temperature samples."""
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_WRIST_TEMP, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6359,6 +7495,10 @@ class VaultbeatLocalService:
         a trap for every other; a caller that wants a short list passes it.
         """
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
+        if (bad := _validate_positive_int(day_limit, "day_limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_BASAL_ENERGY, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6379,12 +7519,10 @@ class VaultbeatLocalService:
         if limit is not None:
             parsed = parsed[:limit]
 
-        # Group by LOCAL calendar day. The old `r.date[:10]` cut took the UTC
-        # date prefix, which for a UTC+8 user mis-filed every sample between
-        # local 00:00-08:00 (= previous UTC day) into the PREVIOUS day —
-        # ~600-700 kcal of sleeping basal per night, self-cancelling on middle
-        # days but visibly wrong on the edges (2026-07-24 11:40 "today" showed
-        # 191.9 kcal when local 00:00-11:40 alone should hold ~900).
+        # Group by LOCAL calendar day. Taking the UTC date prefix mis-files
+        # overnight samples for UTC+ users into the previous day — ~600-700 kcal
+        # of sleeping basal per night, self-cancelling on middle days but
+        # visibly short on the newest day.
         # Sum kcal AND count buckets in the same pass. The count was previously
         # discarded here, and losing it at this line is what made every
         # downstream consumer unable to tell a 24-hour day from a 12-hour one:
@@ -6493,13 +7631,12 @@ class VaultbeatLocalService:
         A day can also be PARTLY covered, which is the common case and the one
         that used to be invisible: basal arrives as one blob per hour, so a
         Watch left on the charger produces a real-looking row that is short in
-        exact proportion to the hours it missed. 2026-08-19 came back as
-        1221 kcal (16 of 24 hours) and 2026-08-14 as 883 kcal (12 of 24) —
-        both fed straight into the average, pulling it down 178 kcal/day.
-        `basal_hours_covered` reports it and `basal_incomplete` flags it; such
-        days stay in `days` (a caller asking for a window should see every day
-        in it) and are kept out of `average_tdee_kcal`, with the reason listed
-        in `average_excluded_days`.
+        exact proportion to the hours it missed (for example, 12-16 of 24 hours
+        reads as a sharply depressed daily total and drags a multi-week average
+        downward). `basal_hours_covered` reports it and `basal_incomplete` flags
+        it; such days stay in `days` (a caller asking for a window should see
+        every day in it) and are kept out of `average_tdee_kcal`, with the
+        reason listed in `average_excluded_days`.
 
         This matters more than a normal rounding error because there is a
         standing downstream action: a cut is set at `average_tdee_kcal - 500`.
@@ -6517,6 +7654,8 @@ class VaultbeatLocalService:
         # that was present and readable the whole time. That is an
         # Invariant 57 violation (rendering "I truncated the list" as "the Watch
         # was off"), so this asks for everything and does its own windowing.
+        if (bad := _validate_positive_int(days, "days", allow_none=False)) is not None:
+            return bad
         basal_task = asyncio.create_task(
             self.basal_energy_records(owner=owner, fresh=fresh, day_limit=None)
         )
@@ -6540,7 +7679,13 @@ class VaultbeatLocalService:
                 day_key = _local_calendar_day(dt).isoformat()
             except (ValueError, KeyError):
                 continue
-            active_by_day[day_key] = d.get("active_energy_kcal", 0.0)
+            raw_active = d.get("active_energy_kcal")
+            if (
+                isinstance(raw_active, (int, float))
+                and not isinstance(raw_active, bool)
+                and math.isfinite(raw_active)
+            ):
+                active_by_day[day_key] = float(raw_active)
 
         # Both upstream reads above are deliberately UNLIMITED, so this union is
         # every day either stream can account for — which makes it the honest
@@ -6551,18 +7696,18 @@ class VaultbeatLocalService:
         all_days = _universe[:days]
 
         # Today is a PARTIAL day (its basal/active are still accumulating) —
-        # 2026-07-24 at 11:40 it showed 213 kcal and dragged a ~2617 average
-        # down to 2136, a distortion the size of an entire diet deficit. It
-        # stays in `days` (callers may want the live number) but is flagged
-        # and excluded from the average.
+        # mid-day totals can sit hundreds of kcal below a full day and heavily
+        # distort a multi-day average. It stays in `days` (callers may want the
+        # live number) but is flagged and excluded from the average.
         today_key = _local_calendar_day(datetime.now(UTC)).isoformat()
 
         out = []
         for day in all_days:
             b = basal_by_day.get(day)
             hours = basal_hours_by_day.get(day)
-            a = active_by_day.get(day, 0.0)
-            total = (b or 0.0) + a
+            a = active_by_day.get(day)
+            active_missing = a is None
+            total = (b or 0.0) + (a or 0.0)
             # A missing day is the most incomplete day there is (0 of 24), so it
             # sets this too — a consumer that only looks at `basal_incomplete`
             # must not accidentally treat "no data at all" as fine. `hours is
@@ -6575,9 +7720,10 @@ class VaultbeatLocalService:
             out.append({
                 "day": day,
                 "basal_kcal": b,
-                "active_kcal": round(a, 1),
+                "active_kcal": round(a, 1) if a is not None else None,
                 "total_kcal": round(total, 1),
                 "basal_missing": b is None,
+                "active_missing": active_missing,
                 "partial": day == today_key,
                 # ADD-ONLY (2026-08-20). `basal_missing` and `partial` keep their
                 # exact original meanings — "no basal row at all" and "this is
@@ -6601,6 +7747,8 @@ class VaultbeatLocalService:
                 excluded.append({"day": day_str, "reason": "basal_missing"})
             elif d["basal_incomplete"]:
                 excluded.append({"day": day_str, "reason": "basal_incomplete"})
+            elif d["active_missing"]:
+                excluded.append({"day": day_str, "reason": "active_missing"})
             else:
                 totals_with_basal.append(float(d["total_kcal"] or 0.0))
         avg_tdee: float | None = (
@@ -6616,12 +7764,13 @@ class VaultbeatLocalService:
             "average_excluded_days": excluded,
             "average_note": (
                 f"average over {len(totals_with_basal)} complete days; excludes today "
-                f"(partial, still accumulating), days with no basal data at all, and "
-                f"days with fewer than {_BASAL_MIN_HOURS_COVERED} of "
+                f"(partial, still accumulating), days with no basal data at all, days "
+                f"with fewer than {_BASAL_MIN_HOURS_COVERED} of "
                 f"{_BASAL_HOURS_PER_DAY} hourly basal buckets (Watch not worn or not "
                 f"synced — its kcal is short in proportion, so it would drag the "
-                f"average down). Every exclusion is listed with its reason in "
-                f"average_excluded_days."
+                f"average down), and days with no active energy data (missing active "
+                f"energy is never treated as 0 kcal). Every exclusion is listed with "
+                f"its reason in average_excluded_days."
             ),
             "days": out,
             "basal_errors": basal.get("errors", []),
@@ -6650,12 +7799,13 @@ class VaultbeatLocalService:
     async def vo2max_records(self, *, limit: int | None = None, owner: str | None = None, fresh: bool = False) -> dict[str, Any]:
         """Return recent VO2Max samples with a peak / trough summary.
 
-        Motivated by the 2026-11 萨武神山 备训 trend tracking (target 45+ from
-        current ~39.3, health.md 训练方案段). Watch computes VO2Max periodically
-        during outdoor brisk walk/run bouts — sparse samples over weeks/months,
-        so newest first and no artificial gap-filling.
+        Apple Watch estimates cardio fitness (VO2Max) periodically during
+        outdoor brisk walk, run, or hiking bouts — sparse samples over
+        weeks/months, so returned newest first with no artificial gap-filling.
         """
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_VO2MAX, limit=None, fresh=fresh)
         if owner:
             records = _select_owner(records, owner)
@@ -6743,14 +7893,27 @@ class VaultbeatLocalService:
         return _attach_owner_guard(summary, records, owner)
 
     async def symptom_summary(
-        self, *, limit: int | None = None, fresh: bool = False, owner: str | None = None
+        self,
+        *,
+        limit: int | None = None,
+        fresh: bool = False,
+        owner: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, Any]:
         """Return recent symptom days grouped by data owner.
 
         Symptom blobs only arrive when someone opted in on iOS (own AI or the
         partner-AI ladder). Sensitive — decoded locally, never re-exported.
+        `since` / `until` ("YYYY-MM-DD", local days, inclusive) restrict both
+        imported days and reported episodes to a calendar window.
         """
 
+        since, until, bad = _parse_day_range(since, until)
+        if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         # Invariant 38 — see the identical note in strength_summary.
         records, errors = await self._records_for_metric(METRIC_SYMPTOM, limit=None, fresh=fresh)
         if not records:
@@ -6778,18 +7941,33 @@ class VaultbeatLocalService:
         for entry in entries:
             key = ((entry.owner_user_id or "").lower(), entry.entry_id)
             prior = newest.get(key)
-            if prior is None or (entry.updated_at or "") >= (prior.updated_at or ""):
+            if prior is None or _entry_version_rank(
+                entry.updated_at, entry.created_at, entry.deleted
+            ) >= _entry_version_rank(prior.updated_at, prior.created_at, prior.deleted):
                 newest[key] = entry
         entries = [e for e in newest.values() if not e.deleted]
         # Same owner filter as every other reader (`me` or `!me` for the partner).
         days = _select_owner(days, owner)
         entries = _select_owner(entries, owner)
-        days, _avail, _oldest = _cut_newest_by_with_span(days, limit, key=lambda d: d.day_start_date)
+        _, _avail, _oldest = _cut_newest_by_with_span(days, None, key=lambda d: d.day_start_date)
+        _, _e_avail, _e_oldest = _cut_newest_by_with_span(entries, None, key=lambda e: e.sort_key())
+        if since or until:
+            days = [
+                d for d in days
+                if (day_local := _local_date_fields(d.day_start_date).get("local_date") or d.day_start_date[:10])
+                and (since is None or day_local >= since)
+                and (until is None or day_local <= until)
+            ]
+            entries = [
+                e for e in entries
+                if (since is None or e.local_date >= since) and (until is None or e.local_date <= until)
+            ]
+        window_rows = len(days) + len(entries)
+        days, _, _ = _cut_newest_by_with_span(days, limit, key=lambda d: d.day_start_date)
         # The two shapes are cut separately on their own business dates
         # (Invariant 38): `limit` HealthKit days AND `limit` reported episodes.
-        entries, _e_avail, _e_oldest = _cut_newest_by_with_span(
-            entries, limit, key=lambda e: e.sort_key()
-        )
+        entries, _, _ = _cut_newest_by_with_span(entries, limit, key=lambda e: e.sort_key())
+        returned_pre_dedup = len(days) + len(entries)
         summary = summarize_symptoms(days, entries)
         # Rows live one level down, grouped per owner. Flattened here so coverage
         # describes the days actually reported, which after the per-owner dedup is
@@ -6822,6 +8000,9 @@ class VaultbeatLocalService:
             total_available=_avail + _e_avail,
             oldest_raw=min(oldest_days) if oldest_days else None,
         )
+        _apply_range_coverage(
+            summary, since, until, window_rows=window_rows, returned_rows=returned_pre_dedup
+        )
         return _attach_errors(summary, errors)
 
     async def state_of_mind_summary(
@@ -6849,6 +8030,8 @@ class VaultbeatLocalService:
         since, until, bad = _parse_day_range(since, until)
         if bad:
             return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         records, errors = await self._records_for_metric(METRIC_STATE_OF_MIND, limit=None, fresh=fresh)
         samples: dict[tuple[str, str], StateOfMindRecord] = {}
         unidentified: list[StateOfMindRecord] = []
@@ -6859,7 +8042,9 @@ class VaultbeatLocalService:
                     entry = parse_state_of_mind_entry(record.payload, owner_user_id=record.owner_user_id)
                     key = ((entry.owner_user_id or "").lower(), entry.entry_id or "")
                     prior = entries.get(key)
-                    if prior is None or (entry.updated_at or "") >= (prior.updated_at or ""):
+                    if prior is None or _entry_version_rank(
+                        entry.updated_at, entry.created_at, entry.deleted
+                    ) >= _entry_version_rank(prior.updated_at, prior.created_at, prior.deleted):
                         entries[key] = entry
                 else:
                     for sample in parse_state_of_mind_day(record.payload, owner_user_id=record.owner_user_id):
@@ -6900,6 +8085,131 @@ class VaultbeatLocalService:
         )
         return _attach_errors(summary, errors)
 
+    async def _fetch_sexual_activity_blobs(
+        self, *, fresh: bool
+    ) -> tuple[list[DecryptedRecord], list[str]]:
+        try:
+            return await self._records_for_metric(METRIC_SEXUAL_ACTIVITY, limit=None, fresh=fresh)
+        except VaultbeatUnsupportedMetricError:
+            return [], [
+                (
+                    f"metric_type '{METRIC_SEXUAL_ACTIVITY}' is not yet supported by the "
+                    "cloud server; other data types are unaffected."
+                )
+            ]
+
+    async def sexual_activity_summary(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        limit: int | None = 90,
+        activity_type: str = "all",
+        owner: str | None = None,
+        partner: bool = False,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
+        """Return sexual activity records from `sexual_activity` and HealthKit `menstrual` blobs.
+
+        Sensitive — decoded locally, never re-exported. Deduplicates HealthKit
+        samples within +/-2h of a same-owner live AI/app `intercourse` entry,
+        excludes tombstones (`deleted == True`), and strictly excludes
+        `masturbation` on any partner read (defense-in-depth).
+        """
+
+        since, until, bad = _parse_day_range(since, until)
+        if bad:
+            return bad
+        if not isinstance(activity_type, str) or activity_type.strip().lower() not in SEXUAL_ACTIVITY_FILTER_TYPES:
+            return {
+                "error": "invalid_activity_type",
+                "requested": activity_type,
+                "message": "Pass `activity_type` as 'all', 'intercourse', or 'masturbation'.",
+            }
+        activity_filter = activity_type.strip().lower()
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
+
+        (sexual_records, sexual_errors), (menstrual_records, menstrual_errors) = await asyncio.gather(
+            self._fetch_sexual_activity_blobs(fresh=fresh),
+            self._records_for_metric(METRIC_MENSTRUAL, limit=None, fresh=fresh),
+        )
+        errors = [*sexual_errors, *menstrual_errors]
+
+        latest_entries: dict[tuple[str, str], SexualActivityRecord] = {}
+        for record in sexual_records:
+            try:
+                entry = parse_sexual_activity_entry(record.payload, owner_user_id=record.owner_user_id)
+            except (KeyError, TypeError, VaultbeatCryptoError, ValueError) as error:
+                errors.append(f"{record.envelope_id}: parse_failed ({type(error).__name__}: {error})")
+                continue
+            key = ((entry.owner_user_id or "").lower(), entry.entry_id or "")
+            prior = latest_entries.get(key)
+            if prior is None or (
+                _version_key(entry.updated_at, None),
+                1 if entry.deleted else 0,
+            ) >= (_version_key(prior.updated_at, None), 1 if prior.deleted else 0):
+                latest_entries[key] = entry
+
+        live_ai = [e for e in latest_entries.values() if not e.deleted]
+        hk_samples, hk_contributing = _sexual_activity_from_menstrual_days(menstrual_records, errors)
+        merged = _dedup_sexual_activity_records(live_ai, hk_samples)
+        merged = _select_owner(merged, owner)
+
+        is_partner_read = bool(partner) or (isinstance(owner, str) and owner.startswith(NOT_OWNER_MARK))
+        me = self.person_owner()
+        if is_partner_read:
+            merged = [r for r in merged if r.activity_type != "masturbation"]
+        elif me is not None:
+            me_lower = me.lower()
+            merged = [
+                r
+                for r in merged
+                if r.activity_type != "masturbation"
+                or (r.owner_user_id is not None and r.owner_user_id.lower().startswith(me_lower))
+            ]
+
+        if activity_filter != "all":
+            merged = [r for r in merged if r.activity_type == activity_filter]
+
+        _, available, oldest = _cut_newest_by_with_span(merged, None, key=lambda r: r.sort_key())
+        if since or until:
+            merged = [
+                r
+                for r in merged
+                if (since is None or r.local_date() >= since)
+                and (until is None or r.local_date() <= until)
+            ]
+        window_rows = len(merged)
+        kept, _, _ = _cut_newest_by_with_span(merged, limit, key=lambda r: r.sort_key())
+        summary = summarize_sexual_activity(kept, activity_type_filter=activity_filter)
+        _attach_coverage(
+            summary,
+            rows=summary["entries"],
+            requested=limit,
+            unit="entries",
+            total_available=available,
+            oldest_raw=oldest,
+        )
+        _apply_range_coverage(
+            summary, since, until, window_rows=window_rows, returned_rows=len(summary["entries"])
+        )
+        if is_partner_read and activity_filter == "masturbation":
+            summary["partner_note"] = (
+                "Masturbation entries are strictly personal-only in Vaultbeat - they are "
+                "never shared with a partner (there is no toggle to share them) and are "
+                "never written to Apple Health. Pass `activity_type=\"intercourse\"` or "
+                "`\"all\"` to read shared partner intercourse entries."
+            )
+        surviving_owners = {(r.owner_user_id or "").lower() for r in kept if r.owner_user_id}
+        contributing = [
+            rec
+            for rec in (*sexual_records, *hk_contributing)
+            if (rec.owner_user_id or "").lower() in surviving_owners
+        ]
+        _attach_owner_guard(summary, contributing, owner)
+        return _attach_errors(summary, errors)
+
     async def notes_summary(
         self,
         *,
@@ -6917,6 +8227,8 @@ class VaultbeatLocalService:
         locally, never re-exported.
         """
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         # Invariant 38 — see the identical note in strength_summary. Notes cut on
         # target_date (the day the note is ABOUT), matching how summarize_notes
         # orders them; created_at would reorder a backdated note to the front.
@@ -6983,6 +8295,10 @@ class VaultbeatLocalService:
         data). Owner's own sessions only — strength has no partner fan-out.
         """
 
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
+        if (bad := _validate_positive_int(limit_days, "limit_days")) is not None:
+            return bad
         # Invariant 38: fetch EVERYTHING, then cut on the payload's own date.
         # Passing `limit` down would cut on created_at (an upload-batch stamp), and
         # a history backfill uploads years of data in minutes — so upload order and
@@ -7043,8 +8359,8 @@ class VaultbeatLocalService:
           logged can be lost.
 
         `note=None` LEAVES THE EXISTING NOTE ALONE — pass `note=""` to clear it.
-        Until 2026-07-28 omitting the note erased it, which is how 07-27's
-        session silently lost `'腿日 + 腹肌'`.
+        Until 2026-07-28 omitting the note erased it, which silently dropped an
+        existing session note on update.
 
         Requires a bind that carried owner identity through the handshake
         (owner_user_id / owner_public_key_base64 / owner_device_id) — a bind
@@ -7186,6 +8502,10 @@ class VaultbeatLocalService:
 
         since, until, bad = _parse_day_range(since, until)
         if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
+        if (bad := _validate_positive_int(limit_days, "limit_days")) is not None:
             return bad
         # Invariant 38 — see the identical note in strength_summary.
         records, errors = await self._records_for_metric(METRIC_FOOD, limit=None, fresh=fresh)
@@ -7641,6 +8961,17 @@ class VaultbeatLocalService:
                         plaintext_obj,
                     )
                 )
+            except VaultbeatTrialExpiredError as error:
+                if not written:
+                    raise
+                failures.append(
+                    {
+                        "date": requested_day.isoformat(),
+                        "ok": False,
+                        "error_class": type(error).__name__,
+                        "error": str(error),
+                    }
+                )
             except Exception as error:  # noqa: BLE001 — one bad day must not drop the rest
                 failures.append(
                     {
@@ -7863,7 +9194,7 @@ class VaultbeatLocalService:
     ) -> dict[str, Any]:
         """Change ONE item inside one meal, preserving every other item and meal.
 
-        GitHub #157: correcting "含糖柠檬水" to "无糖柠檬水" used to require
+        GitHub #157: correcting "sweetened lemonade" to "unsweetened lemonade" used to require
         reading the whole day, editing it and rewriting it with the
         replace-the-day tool — one typo away from deleting the other meals.
 
@@ -8075,6 +9406,13 @@ class VaultbeatLocalService:
         from datetime import date as _date_type
 
         requested_day = _date_type.fromisoformat(date) if date else _date_type.today()
+        if isinstance(weight_kg, bool) or not isinstance(weight_kg, (int, float)):
+            raise VaultbeatArgumentRefusedError(
+                f"weight_kg must be a number, got {type(weight_kg).__name__}"
+            )
+        weight_value = float(weight_kg)
+        if not math.isfinite(weight_value) or weight_value <= 0 or weight_value > 500:
+            raise VaultbeatArgumentRefusedError(f"weight_kg out of realistic range: {weight_kg}")
 
         # Demo mode has no account to write to — see `_demo_write_refusal`.
         # Sits BELOW the argument validation above, so a malformed call still
@@ -8101,9 +9439,6 @@ class VaultbeatLocalService:
                 # aliases (see pyproject.toml [project.scripts]).
                 "Re-pair by running `uvx vaultbeat-apple-health@latest bind` in a terminal."
             )
-
-        if weight_kg <= 0 or weight_kg > 500:
-            raise VaultbeatArgumentRefusedError(f"weight_kg out of realistic range: {weight_kg}")
 
         # Match iOS: dayID = "body-{dayStart.epoch}", dayStart = local midnight
         # with that day's offset — a summer day written in winter must land on
@@ -8227,7 +9562,7 @@ class VaultbeatLocalService:
 
         # Verify by re-reading (cache-bypass)
         refreshed, read_back = await self._confirm_write(
-            self.weight_trend_summary(fresh=True, limit=30),
+            self.weight_trend_summary(fresh=True, limit=30, owner=config.owner_user_id),
             read_with='get_metric(series="weight_kg")',
             as_written=plaintext_obj,
         )
@@ -8271,8 +9606,8 @@ class VaultbeatLocalService:
         notes are keyed by `noteID`, so one about the partner sits beside the
         user's own.
 
-        Fills the gap the 2026-07-23 roadmap entry describes: "发生了什么"
-        narratives had nowhere to live in Vaultbeat (the `note` kind's
+        Fills the gap for free-text "what happened today"
+        narratives that previously had nowhere to live in Vaultbeat (the `note` kind's
         targetKind was only ever written as sleep/menstrual by iOS), so they
         piled up in local markdown where no metric join can see them. `kind` is
         "general", the one agent-only kind; iOS's VaultbeatNoteTargetKind stores
@@ -8295,7 +9630,7 @@ class VaultbeatLocalService:
 
         Merge matters most for `kind="general"`, which is where symptoms land
         (the owner's standing rule: log any symptom they mention). Discomfort arrives
-        in installments across a day — 恶心 at noon, 头晕 at night — so the
+        in installments across a day — nausea at noon, dizziness at night — so the
         second write of the day is the norm, not the exception. Until
         2026-07-28 this tool had no merge and the docstring pushed
         read-modify-write onto the caller; an agent that had just learned
@@ -8369,7 +9704,9 @@ class VaultbeatLocalService:
             for note_row in kind_group.get("notes", []):
                 if note_row.get("about", "self") != wanted_about:
                     continue
-                if not str(note_row.get("owner_user_id") or "").startswith(config.owner_user_id):
+                if not str(note_row.get("owner_user_id") or "").lower().startswith(
+                    config.owner_user_id.lower()
+                ):
                     continue
                 raw_date = note_row.get("target_date")
                 if not isinstance(raw_date, str):
@@ -8612,7 +9949,9 @@ class VaultbeatLocalService:
             except (KeyError, TypeError, VaultbeatCryptoError, ValueError):
                 continue
             if version.entry_id == wanted and (
-                newest is None or (version.updated_at or "") >= (newest.updated_at or "")
+                newest is None
+                or _entry_version_rank(version.updated_at, version.created_at, version.deleted)
+                >= _entry_version_rank(newest.updated_at, newest.created_at, newest.deleted)
             ):
                 newest = version
         if newest is not None:
@@ -8735,9 +10074,9 @@ class VaultbeatLocalService:
             default_onset=None,
         )
 
-        stamp = _symptom_wire_instant(datetime.now(UTC))
+        created_at, updated_at = _entry_stamps(existing.created_at, existing.updated_at)
         payload = _symptom_entry_payload(
-            existing.entry_id, fields, created_at=existing.created_at or stamp, updated_at=stamp
+            existing.entry_id, fields, created_at=created_at, updated_at=updated_at
         )
         before = existing.to_dict()
         server_response = await self._seal_and_write_symptom(config, payload, new_version=True)
@@ -8785,10 +10124,11 @@ class VaultbeatLocalService:
             return _demo_write_refusal("delete_symptom")
         config = self._require_agent_write_config()
         existing = await self._find_own_symptom_entry(entry_id, config)
+        _, tombstone_updated_at = _entry_stamps(None, existing.updated_at)
         tombstone = {
             "entryID": existing.entry_id,
             "deleted": True,
-            "updatedAt": _symptom_wire_instant(datetime.now(UTC)),
+            "updatedAt": tombstone_updated_at,
         }
         server_response = await self._seal_and_write_symptom(config, tombstone, new_version=True)
         return {
@@ -8903,7 +10243,9 @@ class VaultbeatLocalService:
             except (KeyError, TypeError, VaultbeatCryptoError, ValueError):
                 continue
             if version.entry_id == wanted and (
-                newest is None or (version.updated_at or "") >= (newest.updated_at or "")
+                newest is None
+                or _entry_version_rank(version.updated_at, version.created_at, version.deleted)
+                >= _entry_version_rank(newest.updated_at, newest.created_at, newest.deleted)
             ):
                 newest = version
         if newest is None:
@@ -8915,10 +10257,11 @@ class VaultbeatLocalService:
             raise VaultbeatArgumentRefusedError(f"state of mind entry {wanted!r} was already deleted")
         if (newest.owner_user_id or "").lower() != (config.owner_user_id or "").lower():
             raise VaultbeatArgumentRefusedError(f"state of mind entry {wanted!r} belongs to another account")
+        _, tombstone_updated_at = _entry_stamps(None, newest.updated_at)
         tombstone = {
             "entryID": wanted,
             "deleted": True,
-            "updatedAt": _symptom_wire_instant(datetime.now(UTC)),
+            "updatedAt": tombstone_updated_at,
         }
         client = self._client(config)
         server_response = await self._seal_and_write_entry(
@@ -8935,15 +10278,217 @@ class VaultbeatLocalService:
             "server_response": _server_facts(server_response),
         }
 
+    # ── Sexual activity (GitHub #38, #150) ───────────────────────────────────
+
+    async def _read_back_sexual_activity_entry(
+        self, entry_id: str, owner: str | None
+    ) -> dict[str, Any] | None:
+        records, _errors = await self._records_for_metric(
+            METRIC_SEXUAL_ACTIVITY, limit=None, fresh=True
+        )
+        owner_lower = (owner or "").lower()
+        newest: SexualActivityRecord | None = None
+        for record in records:
+            try:
+                candidate = parse_sexual_activity_entry(
+                    record.payload, owner_user_id=record.owner_user_id
+                )
+            except (KeyError, TypeError, VaultbeatCryptoError, ValueError):
+                continue
+            if candidate.entry_id != entry_id:
+                continue
+            if owner_lower and (candidate.owner_user_id or "").lower() != owner_lower:
+                continue
+            if newest is None or (
+                _version_key(candidate.updated_at, None),
+                1 if candidate.deleted else 0,
+            ) >= (_version_key(newest.updated_at, None), 1 if newest.deleted else 0):
+                newest = candidate
+        if newest is None or newest.deleted:
+            return None
+        return newest.to_dict()
+
+    async def _find_own_sexual_activity_entry(
+        self, entry_id: str, config: LocalServerConfig
+    ) -> SexualActivityRecord:
+        wanted = entry_id.strip()
+        records, _errors = await self._records_for_metric(
+            METRIC_SEXUAL_ACTIVITY, limit=None, fresh=True
+        )
+        me = (config.owner_user_id or "").lower()
+        by_owner: dict[str, SexualActivityRecord] = {}
+        for record in records:
+            try:
+                version = parse_sexual_activity_entry(
+                    record.payload, owner_user_id=record.owner_user_id
+                )
+            except (KeyError, TypeError, VaultbeatCryptoError, ValueError):
+                continue
+            if version.entry_id != wanted:
+                continue
+            owner_key = (version.owner_user_id or "").lower()
+            prior = by_owner.get(owner_key)
+            if prior is None or (
+                _version_key(version.updated_at, None),
+                1 if version.deleted else 0,
+            ) >= (_version_key(prior.updated_at, None), 1 if prior.deleted else 0):
+                by_owner[owner_key] = version
+
+        if me in by_owner:
+            existing = by_owner[me]
+            if existing.deleted:
+                raise VaultbeatArgumentRefusedError(
+                    f"sexual activity entry {wanted!r} was already deleted"
+                )
+            return existing
+        if by_owner:
+            raise VaultbeatArgumentRefusedError(
+                f"sexual activity entry {wanted!r} belongs to another account"
+            )
+        raise VaultbeatArgumentRefusedError(
+            f"no sexual activity entry {wanted!r} readable by this server — read `entry_id` "
+            "from get_sexual_activity (records with source \"apple_health\" are edited in Apple Health)"
+        )
+
+    async def log_sexual_activity(
+        self,
+        *,
+        activity_type: str = "intercourse",
+        timestamp: str | None = None,
+        protection_used: bool | None = None,
+        protection_type: str | None = None,
+        duration_minutes: int | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Encrypt and write one sexual activity entry (`intercourse` or `masturbation`)."""
+
+        now = datetime.now(UTC)
+        fields = _validate_sexual_activity_fields(
+            activity_type=activity_type,
+            timestamp=timestamp,
+            protection_used=protection_used,
+            protection_type=protection_type,
+            duration_minutes=duration_minutes,
+            notes=notes,
+            now=now,
+        )
+        if self._demo:
+            return _demo_write_refusal("log_sexual_activity")
+        config = self._require_agent_write_config()
+
+        entry_id = new_entry_blob_id(METRIC_SEXUAL_ACTIVITY)
+        stamp = _symptom_wire_instant(now)
+        payload = _sexual_activity_entry_payload(entry_id, fields, updated_at=stamp, deleted=False)
+        client = self._client(config)
+        server_response = await self._seal_and_write_entry(
+            config,
+            payload,
+            metric_type=METRIC_SEXUAL_ACTIVITY,
+            write=client.write_sexual_activity_blob,
+        )
+        entry, read_back = await self._confirm_write(
+            self._read_back_sexual_activity_entry(entry_id, config.owner_user_id),
+            read_with="get_sexual_activity",
+            as_written=payload,
+        )
+        if fields["activityType"] == "intercourse":
+            writeback_note = (
+                "Recorded in Vaultbeat E2EE. Your iPhone syncs intercourse entries to "
+                "Apple Health (Reproductive Health -> Sexual Activity) only when "
+                "\"Allow AI to update Apple Health\" is enabled in the MCP tab of the "
+                "Vaultbeat app (off by default, iOS app 1.3.2 or later). Notes, duration "
+                "and protection type stay in Vaultbeat; Apple Health stores the timestamp "
+                "and protectionUsed status only."
+            )
+        else:
+            writeback_note = (
+                "Recorded privately in Vaultbeat E2EE only. Masturbation entries are "
+                "never written to Apple Health and are never shared with a partner."
+            )
+        return {
+            "entry_id": entry_id,
+            "activity_type": fields["activityType"],
+            "occurred_at": fields["occurredAt"],
+            "end_date": fields["endDate"],
+            "protection_used": fields["protectionUsed"],
+            "protection_type": fields["protectionType"],
+            "duration_minutes": fields["durationMinutes"],
+            "notes": fields["notes"],
+            "server_response": _server_facts(server_response),
+            "entry": entry,
+            **({"read_back": read_back} if read_back else {}),
+            "apple_health_writeback_note": writeback_note,
+        }
+
+    async def delete_sexual_activity(self, *, entry_id: str) -> dict[str, Any]:
+        """Erase one sexual activity entry with a tombstone in a new blob."""
+
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            raise VaultbeatArgumentRefusedError("entry_id must be a non-empty string")
+        if self._demo:
+            return _demo_write_refusal("delete_sexual_activity")
+        config = self._require_agent_write_config()
+        existing = await self._find_own_sexual_activity_entry(entry_id, config)
+        wanted = existing.entry_id or entry_id.strip()
+        _, tombstone_updated_at = _entry_stamps(None, existing.updated_at)
+        tombstone = _sexual_activity_entry_payload(
+            wanted,
+            {
+                "activityType": existing.activity_type,
+                "occurredAt": existing.occurred_at,
+                "endDate": None,
+                "protectionUsed": None,
+                "protectionType": None,
+                "durationMinutes": None,
+                "notes": None,
+            },
+            updated_at=tombstone_updated_at,
+            source=existing.source if existing.source in ("ai_agent", "app") else "ai_agent",
+            deleted=True,
+        )
+        client = self._client(config)
+        server_response = await self._seal_and_write_entry(
+            config,
+            tombstone,
+            metric_type=METRIC_SEXUAL_ACTIVITY,
+            write=client.write_sexual_activity_blob,
+            blob_id=new_entry_blob_id(METRIC_SEXUAL_ACTIVITY),
+        )
+        if existing.activity_type == "intercourse":
+            writeback_note = (
+                "Removed from Vaultbeat reads immediately. On your iPhone's next sync, "
+                "Vaultbeat removes any matching sample it wrote to Apple Health and "
+                "propagates the deletion to your other paired devices (and partner if shared)."
+            )
+        else:
+            writeback_note = (
+                "Removed from Vaultbeat reads immediately. On your iPhone's next sync, "
+                "the deletion propagates to your other paired devices. Masturbation "
+                "entries are never written to Apple Health."
+            )
+        return {
+            "entry_id": wanted,
+            "activity_type": existing.activity_type,
+            "occurred_at": existing.occurred_at,
+            "deleted": True,
+            "deleted_entry": existing.to_dict(),
+            "server_response": _server_facts(server_response),
+            "apple_health_writeback_note": writeback_note,
+        }
+
     def _probe_cloud(self, api_base_url: str) -> tuple[bool, str]:
         """Reachability probe: any HTTP answer (even 401/405) proves the edge
         is reachable; only transport-level failures count as unreachable.
         Split out so tests can monkeypatch it without a network."""
         import httpx  # lazy — keep the cache-hit CLI start fast
 
+        from vaultbeat_mcp_local.client import _user_agent
+
         try:
             response = httpx.get(
-                api_base_url.rstrip("/") + "/mcp-sync", timeout=10.0
+                api_base_url.rstrip("/") + "/mcp-sync",
+                headers={"user-agent": _user_agent()},
+                timeout=10.0,
             )
             # Unauthenticated on purpose, so a 401 here is the expected answer and
             # says nothing about this server's token — the old "cloud answered
@@ -9085,6 +10630,21 @@ class VaultbeatLocalService:
     #: bug, but a possible one — cannot spin here; it is not expected to bind.
     _SERIES_MAX_WIDENINGS = 5
 
+    #: Backing methods whose rows are containers for multiple or optional
+    #: sub-series (e.g. `activity_summary` holds 19 series, `weight_trend_summary`
+    #: holds 4, `menstrual_cycle_summary` holds optional `basal_body_temp_c`).
+    #: Copying parent-kind coverage onto these lies about sparse or empty
+    #: sub-series, so `_series_points` computes per-series coverage directly from
+    #: `daily_series_with_counts` over the full backing read.
+    _PER_SERIES_COVERAGE_METHODS: ClassVar[frozenset[str]] = frozenset(
+        {
+            method
+            for method, count in Counter(spec.method for spec in SERIES).items()
+            if count > 1
+        }
+        | {"menstrual_cycle_summary", "total_energy_records"}
+    )
+
     async def _series_points(
         self, spec: Any, *, days: int, owner: str | None, fresh: bool,
         since: str | None = None, until: str | None = None,
@@ -9102,22 +10662,46 @@ class VaultbeatLocalService:
         if fetch is None:  # pragma: no cover — SERIES is checked by a test
             raise VaultbeatUnsupportedMetricError(spec.method)
 
+        per_series_cov = spec.method in self._PER_SERIES_COVERAGE_METHODS
+
+        def _with_series_coverage(
+            raw_summary: dict[str, Any], all_points: dict[str, float]
+        ) -> dict[str, Any]:
+            if not per_series_cov:
+                return raw_summary
+            all_days = sorted(all_points)
+            return {
+                **raw_summary,
+                "_series_coverage": {
+                    "total_available": len(all_days),
+                    "oldest_available": all_days[0] if all_days else None,
+                    "total_available_unit": "days",
+                },
+            }
+
         if since or until:
             # A calendar window: read the whole history once, keep the days in
-            # range. Counting "newest N days with data" cannot express "July"
-            # (2026-09-24: comparing a summer with a semester meant hand-picking
-            # dates out of a table).
+            # range. Count `rows_consumed` strictly over the in-window days.
             summary = await fetch(limit=None, owner=owner, fresh=fresh)
-            points, consumed = daily_series(summary, spec)
+            all_points, day_counts = daily_series_with_counts(summary, spec)
             kept = {
-                d: v for d, v in points.items()
+                d: v for d, v in all_points.items()
                 if (since is None or d >= since) and (until is None or d <= until)
             }
-            return kept, consumed, summary
+            consumed = sum(day_counts[d] for d in kept)
+            return kept, consumed, _with_series_coverage(summary, all_points)
+
+        if per_series_cov:
+            summary = await fetch(limit=None, owner=owner, fresh=fresh)
+            all_points, day_counts = daily_series_with_counts(summary, spec)
+            newest = sorted(all_points)[-days:] if days > 0 else []
+            kept = {d: all_points[d] for d in newest}
+            consumed = sum(day_counts[d] for d in kept)
+            return kept, consumed, _with_series_coverage(summary, all_points)
 
         limit = max(days * self._SERIES_ROW_MULTIPLIER, self._SERIES_ROW_FLOOR)
         summary = await fetch(limit=limit, owner=owner, fresh=fresh)
-        points, consumed = daily_series(summary, spec)
+        points, day_counts = daily_series_with_counts(summary, spec)
 
         # 🔴 Widen and re-ask while the window is SHORT and the rows arrived at
         # the ceiling. Both conditions are needed and they mean different things:
@@ -9126,21 +10710,6 @@ class VaultbeatLocalService:
         #     the same rows.
         #   · rows landing exactly at `limit` is what says the server had more
         #     to give. Fewer than `limit` means the history genuinely ended.
-        # Measured before this loop existed: a kind with 6 samples a day, asked
-        # for 30 days against 60 days of stored history, returned 20 days with
-        # `window_satisfied: false` — which is TRUE but reads as the wrong
-        # thing, because the coverage note explains that flag as "that is all
-        # the history this server holds … re-check after a re-sync". So the
-        # trend was computed over a third of the requested span while the agent
-        # was told to send the user to re-sync data that was already there.
-        #
-        # ⚠️ "Arrived at the ceiling" is asked of the READ METHOD first, through
-        # its `coverage.more_available` (`_fetch_was_cut`): only the method knows
-        # what its `limit` counts, and basal energy counts hourly samples while
-        # returning days. Raw rows are only the fallback for a reader that does
-        # not say — and even then never `consumed`: `daily_series` drops rows
-        # with no day, a non-numeric field, a bool or a NaN, so `consumed` can
-        # sit below `limit` on a response that was in fact truncated.
         #
         # `fresh` is not repeated: the first ask already refreshed the cache if
         # it was going to, and every widening after that is served locally.
@@ -9149,10 +10718,12 @@ class VaultbeatLocalService:
                 break
             limit *= 2
             summary = await fetch(limit=limit, owner=owner, fresh=False)
-            points, consumed = daily_series(summary, spec)
+            points, day_counts = daily_series_with_counts(summary, spec)
 
         newest = sorted(points)[-days:] if days > 0 else []
-        return {d: points[d] for d in newest}, consumed, summary
+        kept = {d: points[d] for d in newest}
+        consumed = sum(day_counts[d] for d in kept)
+        return kept, consumed, summary
 
     async def _analysis_points(
         self, spec: Any, *, days: int, owner: str | None, fresh: bool,
@@ -9180,7 +10751,11 @@ class VaultbeatLocalService:
                 return points, consumed, raw, None
             today = _local_calendar_day(datetime.now(UTC)).isoformat()
             dropped = today if today in points else None
-            return {d: v for d, v in points.items() if d != today}, consumed, raw, dropped
+            complete = {d: v for d, v in points.items() if d != today}
+            if dropped is not None:
+                _, counts = daily_series_with_counts(raw, spec)
+                consumed = sum(counts.get(d, 0) for d in complete)
+            return complete, consumed, raw, dropped
         if not spec.cumulative:
             points, consumed, raw = await self._series_points(spec, days=days, owner=owner, fresh=fresh)
             return points, consumed, raw, None
@@ -9189,7 +10764,10 @@ class VaultbeatLocalService:
         dropped = today if today in points else None
         complete = {d: v for d, v in points.items() if d != today}
         newest = sorted(complete)[-days:] if days > 0 else []
-        return {d: complete[d] for d in newest}, consumed, raw, dropped
+        kept = {d: complete[d] for d in newest}
+        _, counts = daily_series_with_counts(raw, spec)
+        consumed = sum(counts.get(d, 0) for d in kept)
+        return kept, consumed, raw, dropped
 
     @staticmethod
     def _unknown_series(name: str) -> dict[str, Any]:
@@ -9230,15 +10808,23 @@ class VaultbeatLocalService:
         if fresh or len(methods) < 2 or self.cache.ttl_seconds <= 0:
             return
         gate = asyncio.Semaphore(_CONCURRENT_KIND_READS)
+        trial_expired: VaultbeatTrialExpiredError | None = None
 
         async def warm(method: str) -> None:
+            nonlocal trial_expired
             async with gate:
+                if trial_expired is not None:
+                    return
                 try:
                     await getattr(self, method)(limit=None, owner=owner, fresh=False)
+                except VaultbeatTrialExpiredError as exc:
+                    trial_expired = exc
                 except Exception as exc:  # noqa: BLE001 — reported per series by the caller
                     _LOG.debug("prefetch of %s failed; the per-series read will report it: %r", method, exc)
 
         await asyncio.gather(*(warm(method) for method in methods))
+        if trial_expired is not None:
+            raise trial_expired
 
     async def series_overview(
         self, *, owner: str | None = None, fresh: bool = False
@@ -9270,15 +10856,24 @@ class VaultbeatLocalService:
         # and back to back they summed to 170 s cold (see
         # `sync_decrypted_records`). Results are consumed in catalog order.
         gate = asyncio.Semaphore(_CONCURRENT_KIND_READS)
+        trial_expired: VaultbeatTrialExpiredError | None = None
 
         async def read(method: str) -> Any:
+            nonlocal trial_expired
             async with gate:
+                if trial_expired is not None:
+                    return trial_expired
                 try:
                     return await getattr(self, method)(limit=None, owner=owner, fresh=fresh)
+                except VaultbeatTrialExpiredError as error:
+                    trial_expired = error
+                    return error
                 except Exception as error:  # noqa: BLE001 — reported per row below
                     return error
 
         results = await asyncio.gather(*(read(method) for method in by_method))
+        if trial_expired is not None:
+            raise trial_expired
 
         out: list[dict[str, Any]] = []
         for (method, specs), result in zip(by_method.items(), results, strict=True):
@@ -9309,7 +10904,7 @@ class VaultbeatLocalService:
                 # A binding that cannot tell its owner apart averages two people
                 # into each day here exactly as `get_metric` would — which refuses
                 # (Invariant 87). The catalog has to refuse too, or its `latest`
-                # is a number true of neither (82.9 kg and 39.5 kg → 61.2; review
+                # is a number true of neither (70.0 kg and 55.0 kg -> 62.5; review
                 # R7 on #9).
                 if (refusal := _mixed_owner_refusal(spec, result, owner)) is not None:
                     out.append({
@@ -9330,7 +10925,7 @@ class VaultbeatLocalService:
                         "rows": len(days),
                         "first_date": days[0] if days else None,
                         "last_date": days[-1] if days else None,
-                        "latest": points[days[-1]] if days else None,
+                        "latest": round(points[days[-1]], 3) if days else None,
                         **({"note": spec.direction_note} if spec.direction_note else {}),
                     }
                 )
@@ -9347,6 +10942,8 @@ class VaultbeatLocalService:
             return self._unknown_series(series)
         since, until, bad = _parse_day_range(since, until)
         if bad:
+            return bad
+        if (bad := _validate_positive_int(days, "days", allow_none=False)) is not None:
             return bad
         points, consumed, raw, partial = await self._analysis_points(
             spec, days=days, owner=owner, fresh=fresh, since=since, until=until
@@ -9386,6 +10983,8 @@ class VaultbeatLocalService:
             return await self._compare_explicit_periods(
                 spec, period=period, baseline=baseline, owner=owner, fresh=fresh
             )
+        if (bad := _validate_positive_int(days, "days", allow_none=False)) is not None:
+            return bad
         points, consumed, raw, partial = await self._analysis_points(
             spec, days=days * 2, owner=owner, fresh=fresh
         )
@@ -9430,20 +11029,26 @@ class VaultbeatLocalService:
         b_since, b_until, bad = _parse_period(baseline, "baseline")
         if bad:
             return bad
-        recent, consumed, raw, partial = await self._analysis_points(
+        recent, _recent_consumed, raw, partial = await self._analysis_points(
             spec, days=0, owner=owner, fresh=fresh, since=p_since, until=p_until
         )
         if (refusal := _mixed_owner_refusal(spec, raw, owner)) is not None:
             return refusal
+        all_points, day_counts = daily_series_with_counts(raw, spec)
         earlier = {
-            d: v for d, v in daily_series(raw, spec)[0].items()
+            d: v for d, v in all_points.items()
             if (b_since is None or d >= b_since) and (b_until is None or d <= b_until)
         }
+        if spec.cumulative:
+            today = _local_calendar_day(datetime.now(UTC)).isoformat()
+            if today in earlier:
+                earlier = {d: v for d, v in earlier.items() if d != today}
+                partial = partial or today
         result = compare_periods(recent, earlier, spec)
         result["period"] = {"since": p_since, "until": p_until}
         result["baseline"] = {"since": b_since, "until": b_until}
-        result["rows_consumed"] = consumed
         both = {**earlier, **recent}
+        result["rows_consumed"] = sum(day_counts.get(d, 0) for d in both)
         _attach_series_exclusions(
             result, both, raw, spec, partial_today=partial,
             windows=[(p_since, p_until), (b_since, b_until)],
@@ -9476,7 +11081,9 @@ class VaultbeatLocalService:
         since, until, bad = _parse_day_range(since, until)
         if bad:
             return bad
-        if not -30 <= lag_days <= 30:
+        if (bad := _validate_positive_int(days, "days", allow_none=False)) is not None:
+            return bad
+        if isinstance(lag_days, bool) or not isinstance(lag_days, int) or not -30 <= lag_days <= 30:
             return {"error": "invalid_lag_days", "requested": lag_days,
                     "message": "`lag_days` must be between -30 and 30."}
         spec_a = series_lookup(series_a)
@@ -9488,11 +11095,15 @@ class VaultbeatLocalService:
         a_points, a_rows, a_raw, a_partial = await self._analysis_points(
             spec_a, days=days, owner=owner, fresh=fresh, since=since, until=until
         )
-        b_points, b_rows, b_raw, b_partial = await self._analysis_points(
-            spec_b, days=days + abs(lag_days), owner=owner, fresh=fresh,
-            since=since,
-            until=(date.fromisoformat(until) + timedelta(days=max(lag_days, 0))).isoformat()
-            if until else None,
+        b_since = (date.fromisoformat(since) + timedelta(days=lag_days)).isoformat() if since else None
+        b_until = (date.fromisoformat(until) + timedelta(days=lag_days)).isoformat() if until else None
+        b_points_orig, b_rows, b_raw, b_partial = await self._analysis_points(
+            spec_b,
+            days=days + abs(lag_days),
+            owner=owner,
+            fresh=fresh,
+            since=b_since,
+            until=b_until,
         )
         if lag_days:
             # Pair a on day D with b on day D + lag: "a short night → HRV two
@@ -9500,14 +11111,27 @@ class VaultbeatLocalService:
             # shared-day logic below needs no second path.
             b_points = {
                 (date.fromisoformat(d) - timedelta(days=lag_days)).isoformat(): v
-                for d, v in b_points.items()
+                for d, v in b_points_orig.items()
             }
+        else:
+            b_points = b_points_orig
         for spec_x, raw_x in ((spec_a, a_raw), (spec_b, b_raw)):
             if (refusal := _mixed_owner_refusal(spec_x, raw_x, owner)) is not None:
                 return refusal
         result = correlate(a_points, b_points, spec_a, spec_b)
-        if partial := (a_partial or b_partial):
-            result["excluded_days"] = [{"day": partial, "reason": "partial_today"}]
+        _attach_correlate_exclusions(
+            result,
+            a_points=a_points,
+            a_raw=a_raw,
+            spec_a=spec_a,
+            a_partial=a_partial,
+            a_windows=[(since, until)] if since or until else None,
+            b_points_orig=b_points_orig,
+            b_raw=b_raw,
+            spec_b=spec_b,
+            b_partial=b_partial,
+            b_windows=[(b_since, b_until)] if b_since or b_until else None,
+        )
         result["requested_days"] = days
         result["rows_consumed"] = {"a": a_rows, "b": b_rows}
         result["note"] = _SERIES_NOTE
@@ -9515,23 +11139,45 @@ class VaultbeatLocalService:
         # coefficient is computed over, and Invariant 62 asks that coverage
         # describe the set the numbers come from rather than the set that was
         # fetched. A union here would report 30 days behind an r built on 11.
-        shared = {d: a_points[d] for d in sorted(set(a_points) & set(b_points))}
+        shared_days = sorted(set(a_points) & set(b_points))
+        shared = {d: a_points[d] for d in shared_days}
+        shared_b = {
+            (date.fromisoformat(d) + timedelta(days=lag_days)).isoformat(): b_points[d]
+            for d in shared_days
+        }
         if lag_days:
             result["lag_days"] = lag_days
             result["lag_note"] = (
                 f"`{series_a}` on each day is paired with `{series_b}` {abs(lag_days)} "
                 f"day(s) {'later' if lag_days > 0 else 'earlier'}."
             )
-        _attach_sources(result, shared, a_raw)
+        _attach_correlate_sources(
+            result,
+            shared_a=shared,
+            a_raw=a_raw,
+            spec_a=spec_a,
+            shared_b=shared_b,
+            b_raw=b_raw,
+            spec_b=spec_b,
+        )
         _attach_series_coverage(result, shared, requested=days, source=a_raw)
         _apply_range_coverage(result, since, until)
+        if (
+            owner
+            and owner.startswith(NOT_OWNER_MARK)
+            and (
+                (not a_points and _rows_returned(a_raw, spec_a) == 0)
+                or (not b_points and _rows_returned(b_raw, spec_b) == 0)
+            )
+        ):
+            result.setdefault("partner_note", PARTNER_EMPTY_HINT)
         return result
 
     # ── Generic reader: get_metric / get_intraday ──────────────────────────
     #
     # One tool for every one-number-per-day quantity instead of one tool per kind
-    # (owner, 2026-09-22: more data sources are coming, and the per-kind shape
-    # costs a tool, a prompt reference and a doc row for every one of them).
+    # (more data sources are coming, and the per-kind shape costs a tool, a
+    # prompt reference and a doc row for every one of them).
     # It reads through `_series_points` — the same path trend/compare/correlate
     # use — so a value printed here can never disagree with an analysis of it.
 
@@ -9552,6 +11198,7 @@ class VaultbeatLocalService:
         else:
             config = self.store.load()
             me = config.owner_user_id if config else None
+        me = me.strip() if isinstance(me, str) else None
         if not me:
             return None
         return f"{NOT_OWNER_MARK}{me}" if partner else me
@@ -9568,6 +11215,8 @@ class VaultbeatLocalService:
 
         # `None` means "all of it" for every other reader; here it used to mean
         # 30 days, so a calendar-window read of TDEE silently lost the rest.
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         return await self.total_energy_burned(days=limit or _ALL_DAYS, owner=owner, fresh=fresh)
 
     async def metric_values(
@@ -9600,8 +11249,8 @@ class VaultbeatLocalService:
                 "requested": granularity,
                 "allowed": list(_GRANULARITIES),
             }
-        if days < 1:
-            return {"error": "invalid_days", "requested": days, "message": "`days` must be at least 1."}
+        if (bad := _validate_positive_int(days, "days", allow_none=False)) is not None:
+            return bad
 
         if series is None:
             names = [spec.name for spec in SERIES]
@@ -9622,14 +11271,16 @@ class VaultbeatLocalService:
                 unknown = True
                 metrics.append({"series": name, "error": "unknown_series"})
                 continue
-            # Refresh each BACKING METHOD once: activity alone backs five series,
-            # and a fresh read per series would pull the same kind five times.
+            # Refresh each BACKING METHOD once: activity backs 19 series, and a
+            # fresh read per series would pull the same kind nineteen times.
             want_fresh = fresh and spec.method not in refreshed
             refreshed.add(spec.method)
             try:
                 points, consumed, raw = await self._series_points(
                     spec, days=days, owner=owner, fresh=want_fresh, since=since, until=until
                 )
+            except VaultbeatTrialExpiredError:
+                raise
             except Exception as error:  # noqa: BLE001
                 # One unreadable kind must not blank the others the agent asked for.
                 metrics.append(
@@ -9656,9 +11307,9 @@ class VaultbeatLocalService:
             # "Not shared" only when the partner's kind came back with no rows at
             # all. Rows present but no points means the kind IS shared and this
             # field was never measured — body composition on a partner who weighs
-            # in on a plain scale (seen on the owner's account 2026-09-23: 14 days
-            # of her weight, zero of body fat). Calling that "not shared" would
-            # send the user to a sharing switch that is already on.
+            # in on a plain scale (weight rows present, zero body fat). Calling
+            # that "not shared" would send the user to a sharing switch that is
+            # already on.
             if (
                 not points
                 and owner
@@ -9710,12 +11361,19 @@ class VaultbeatLocalService:
         *,
         series: str = "hrv_sdnn",
         granularity: str = "hourly",
-        limit: int = 168,
+        limit: int | None = 168,
         owner: str | None = None,
         fresh: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, Any]:
         """Sub-daily samples for the kinds that record several per day."""
 
+        since, until, bad = _parse_day_range(since, until)
+        if bad:
+            return bad
+        if (bad := _validate_positive_int(limit, "limit")) is not None:
+            return bad
         if series not in _INTRADAY_SERIES:
             return {
                 "error": "unknown_intraday_series",
@@ -9734,32 +11392,47 @@ class VaultbeatLocalService:
             }
 
         if granularity == "raw":
-            return await self.hrv_records(limit=limit, owner=owner, fresh=fresh)
+            return await self.hrv_records(
+                limit=limit, owner=owner, fresh=fresh, since=since, until=until
+            )
 
-        # Hourly first, raw as the fallback. `hrv_hourly` only started being
-        # written by iOS build 77 (2026-07-22): an account on an older app has
-        # plenty of raw HRV and zero hourly buckets, and serving the empty hourly
-        # result would report "no HRV" to someone whose HRV is right there. App
-        # and MCP versions drift independently and permanently, so the aggregate
-        # kind degrades to the kind it aggregates instead of pretending absence.
-        hourly = await self.hrv_hourly_records(limit=limit, owner=owner, fresh=fresh)
+        # Hourly first, raw as the fallback. `hrv_hourly` shipped in Vaultbeat
+        # iOS 1.2.1: an account on an older app has raw HRV and zero hourly
+        # buckets, and serving the empty hourly result would report "no HRV" to
+        # someone whose HRV is right there. App and MCP versions drift
+        # independently and permanently, so the aggregate kind degrades to the
+        # kind it aggregates instead of pretending absence.
+        hourly = await self.hrv_hourly_records(
+            limit=limit, owner=owner, fresh=fresh, since=since, until=until
+        )
         if hourly.get("records"):
             return hourly
-        raw = await self.hrv_records(limit=limit, owner=owner, fresh=fresh)
+        raw = await self.hrv_records(
+            limit=limit, owner=owner, fresh=fresh, since=since, until=until
+        )
         if not raw.get("records"):
             return hourly
         raw["granularity"] = "raw"
-        raw["granularity_note"] = (
-            "Requested hourly averages, but this account has none — hourly HRV "
-            "requires the iOS app from 2026-07-22 or later. Returned raw per-sample "
-            "HRV instead; the numbers are the same measurements, just not hour-averaged."
-        )
+        who = "your partner has" if (owner and owner.startswith(NOT_OWNER_MARK)) else "this account has"
+        hourly_total = (hourly.get("coverage") or {}).get("total_available") or 0
+        if (since or until) and hourly_total > 0:
+            raw["granularity_note"] = (
+                f"Requested hourly averages for this window, but {who} no hourly buckets in "
+                "that date range (hourly HRV exists outside it). Returned raw per-sample "
+                "HRV for the window instead."
+            )
+        else:
+            raw["granularity_note"] = (
+                f"Requested hourly averages, but {who} none — hourly HRV "
+                "requires Vaultbeat iOS 1.2.1 or later. Returned raw per-sample "
+                "HRV instead; the numbers are the same measurements, just not hour-averaged."
+            )
         return raw
 
     async def doctor(self) -> dict[str, Any]:
-        """Aggregated self-diagnosis for the install/binding first mile
-        (roadmap v1.2.1 "绑定失败自诊断"). Returns machine-readable checks;
-        the CLI renders them as an [OK]/[FAIL] list with hints."""
+        """Aggregated self-diagnosis for the install/binding first mile.
+        Returns machine-readable checks; the CLI renders them as an [OK]/[FAIL]
+        list with hints."""
         checks: list[dict[str, Any]] = []
 
         def add(name: str, ok: bool, detail: str, hint: str | None = None) -> None:
@@ -9834,6 +11507,10 @@ class VaultbeatLocalService:
                         "skipped so demo mode makes no network calls at all; run without "
                         f"{DEMO_ENV} to check for a newer release"
                     ),
+                    "ios_app": (
+                        "skipped so demo mode makes no network calls at all; run without "
+                        f"{DEMO_ENV} to check installed iOS app versions"
+                    ),
                 },
                 "next_step": (
                     f"To diagnose a real install, unset {DEMO_ENV} and run this again."
@@ -9843,19 +11520,11 @@ class VaultbeatLocalService:
                 # this reports genuine per-kind counts rather than a second answer
                 # written by hand.
                 "capabilities": await self._capability_report(),
+                "license": self._license_status(None, demo=True),
                 "scope": self._scope_report(),
             }
 
-        # ⚠️ load() RAISES on a config it cannot read, and that path is earlier
-        # than the `if not config` bail-out below. Uncaught, it takes the whole
-        # doctor down: the CLI prints one bare `error: ConfigError: ...` line,
-        # zero [OK]/[FAIL] rows, and the MCP tool answers isError. So the two
-        # things written specifically for this situation — the [KEY] private-key
-        # location and the scope report — were unreachable at the exact moment
-        # they were needed, on the command every doc names as the first stop.
-        #
-        # A diagnostic tool may not decline to produce a diagnosis. Its whole
-        # job is to speak when everything else is failing.
+        # load() raises on unreadable config/keychain — catch so doctor always speaks.
         try:
             config = self.store.load()
         except ConfigError as error:
@@ -9867,17 +11536,24 @@ class VaultbeatLocalService:
                 "already encrypted. The detail above lists all three key "
                 "locations and what was found in each.",
             )
-            return {"ok": False, "checks": checks, "scope": self._scope_report()}
+            return {
+                "ok": False,
+                "checks": checks,
+                "license": {"status": "unknown", "live_verified": False, "upgrade_required": False},
+                "scope": self._scope_report(),
+            }
 
         if not config:
             add(
                 "config", False, f"no config at {self.store.path}",
                 hint="Run `vaultbeat-apple-health bind` to initialize and pair with the iOS app.",
             )
-            # `scope` rides even the earliest bail-out: "no config" is exactly
-            # when a reader is most likely to start hunting on the client side,
-            # so this is the return that most needs to say where the border is.
-            return {"ok": False, "checks": checks, "scope": self._scope_report()}
+            return {
+                "ok": False,
+                "checks": checks,
+                "license": self._license_status(None),
+                "scope": self._scope_report(),
+            }
         add("config", True, str(self.store.path))
 
         add(
@@ -9886,7 +11562,7 @@ class VaultbeatLocalService:
             hint="The Keychain entry is gone or unreadable. Re-run `vaultbeat-apple-health bind` to mint a fresh identity.",
         )
 
-        reachable, probe_detail = self._probe_cloud(config.api_base_url)
+        reachable, probe_detail = await asyncio.to_thread(self._probe_cloud, config.api_base_url)
         add(
             "cloud_reachable", reachable, probe_detail,
             hint="Check your internet connection / proxy. The cloud endpoint is "
@@ -9900,15 +11576,6 @@ class VaultbeatLocalService:
             f"({CONNECT_SERVER}). Codes expire after 10 minutes - "
             "if the phone scanned but this side stayed pending, re-run bind for a fresh code.",
         )
-        # Informational only: legacy bindings predate the owner-identity
-        # handshake and still decrypt fine — absence must not fail the doctor.
-        #
-        # The second half of the legacy line is conditional on purpose. It used
-        # to be printed only when `capabilities.owner_prefixes` showed two
-        # people, and that list needed every record downloaded (GitHub #9), so
-        # the condition is now stated instead of tested: this binding cannot
-        # tell whether a partner shares data, and if one does, reads cannot
-        # tell the two apart.
         add(
             "owner_identity", True,
             "owner identity received"
@@ -9918,56 +11585,170 @@ class VaultbeatLocalService:
             "of you apart: row reads return both people and daily aggregates refuse. "
             "Re-pairing this machine from the Vaultbeat app fixes it)",
         )
-        # Informational, always ok=True: the pairing-time trial snapshot
-        # (vb-016). It never fails the doctor — the LIVE answer is the
-        # data_roundtrip below, which surfaces a real trial_expired refusal
-        # with its own hint; this row exists so an approaching deadline is
-        # visible BEFORE the first refusal, and the wording keeps naming
-        # itself a snapshot because a purchase made since pairing is
-        # invisible to this machine. Absent when no deadline was recorded.
         access = self.access_snapshot(config)
         if access:
             add("access", True, access["note"])
 
-        counts, counts_failure = await self._data_roundtrip_check(config, reachable, add)
+        counts, counts_failure, roundtrip_ok, trial_expired = await self._data_roundtrip_check(
+            config, reachable, add
+        )
+        ios_app, suppress_app_age = await self._check_ios_app_status(
+            config, roundtrip_ok=roundtrip_ok, add=add
+        )
 
-        installed, latest, version_note = self._client_version_status()
+        installed, latest, version_note = await asyncio.to_thread(self._client_version_status)
         add(
             "client_version",
             latest is None or not self._version_is_older(installed, latest),
             version_note,
             hint=(
                 f"Run `uvx --refresh vaultbeat-apple-health` (or `pip install -U vaultbeat-apple-health`) "
-                f"to move from {installed} to {latest}. Older clients re-download the "
-                f"entire history on every read instead of only what changed."
+                f"to move from {installed} to {latest} and get the latest fixes and tools."
             ),
         )
 
         report: dict[str, Any] = {
             "ok": all(check["ok"] for check in checks),
             "checks": checks,
+            "license": self._license_status(
+                config, trial_expired=trial_expired, roundtrip_ok=roundtrip_ok
+            ),
             "scope": self._scope_report(),
         }
+        if ios_app is not None:
+            report["ios_app"] = ios_app
         if config.is_bound:
             report["capabilities"] = await self._capability_report(
-                config, counts=counts, failure=counts_failure
+                config,
+                counts=counts,
+                failure=counts_failure,
+                suppress_app_age_hint=suppress_app_age,
             )
         return report
+
+    @classmethod
+    def _license_status(
+        cls,
+        config: LocalServerConfig | None,
+        *,
+        demo: bool = False,
+        trial_expired: VaultbeatTrialExpiredError | None = None,
+        roundtrip_ok: bool = False,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Structured license/trial status + upgrade guidance for `vaultbeat_doctor` (#129).
+
+        Reports only observed state (live cloud round-trip when completed, else
+        pairing-time snapshot) and never leaks keys, tokens, or health plaintext.
+        """
+        if demo:
+            return {"status": "demo", "live_verified": False, "upgrade_required": False}
+        if config is None or not config.is_bound:
+            return {"status": "unbound", "live_verified": False, "upgrade_required": False}
+
+        plan_prices = [plan["price"] for plan in PRO_PLANS]
+        plans_csv = ", ".join(plan_prices)
+        if trial_expired is not None:
+            ended = parse_trial_deadline(trial_expired.trial_ended_at) or parse_trial_deadline(
+                config.trial_ends_at
+            )
+            ended_iso = ended.strftime("%Y-%m-%dT%H:%M:%SZ") if ended is not None else None
+            return {
+                "status": "trial_expired",
+                "live_verified": True,
+                "source": "cloud_live",
+                "trial_ended_at": ended_iso,
+                "data_preserved": True,
+                "upgrade_required": True,
+                "action": {
+                    "upgrade_path": f"Open Vaultbeat on iPhone -> {MEMBERSHIP}",
+                    "plans": plan_prices,
+                    "re_pair_required": False,
+                    "summary": (
+                        "Your Vaultbeat Pro free trial has ended. Nothing on your iPhone was "
+                        "deleted - your health data remains on your iPhone, and end-to-end "
+                        "encrypted cloud copies follow the retention policy at "
+                        f"https://vaultbeat.app/privacy. Open Vaultbeat on iPhone -> {MEMBERSHIP} "
+                        f"to choose a Pro plan ({plans_csv}); AI access resumes automatically "
+                        "with no re-pairing."
+                    ),
+                },
+            }
+
+        moment = now or datetime.now(UTC)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=UTC)
+        else:
+            moment = moment.astimezone(UTC)
+        deadline = parse_trial_deadline(config.trial_ends_at)
+        if deadline is not None and deadline >= moment:
+            deadline_iso = deadline.strftime("%Y-%m-%dT%H:%M:%SZ")
+            days_left = max(0, (deadline.date() - moment.date()).days)
+            if deadline <= moment + timedelta(hours=24):
+                return {
+                    "status": "trial_expiring_soon",
+                    "live_verified": False,
+                    "live_access_ok": roundtrip_ok,
+                    "source": "pairing_snapshot",
+                    "trial_ends_at": deadline_iso,
+                    "days_left": days_left,
+                    "upgrade_required": False,
+                    "action": {
+                        "upgrade_path": f"Open Vaultbeat on iPhone -> {MEMBERSHIP}",
+                        "plans": plan_prices,
+                        "re_pair_required": False,
+                        "summary": (
+                            f"The pairing-time free trial ends within 24 hours ({deadline_iso}). "
+                            f"Open Vaultbeat on iPhone -> {MEMBERSHIP} to pick a Pro plan "
+                            f"({plans_csv}) so AI access continues uninterrupted (ignore if Pro "
+                            "was already purchased since pairing)."
+                        ),
+                    },
+                }
+            return {
+                "status": "trial_active",
+                "live_verified": False,
+                "live_access_ok": roundtrip_ok,
+                "source": "pairing_snapshot",
+                "trial_ends_at": deadline_iso,
+                "days_left": days_left,
+                "upgrade_required": False,
+            }
+
+        if roundtrip_ok:
+            return {
+                "status": "active",
+                "live_verified": True,
+                "source": "cloud_live",
+                "upgrade_required": False,
+            }
+
+        out: dict[str, Any] = {"status": "unknown", "live_verified": False, "upgrade_required": False}
+        if deadline is not None:
+            out["snapshot_trial_ended_at"] = deadline.strftime("%Y-%m-%dT%H:%M:%SZ")
+            out["note"] = (
+                "Cloud round-trip did not complete, so live license status could not be "
+                "confirmed; the pairing-time trial deadline has passed."
+            )
+        return out
 
     async def _data_roundtrip_check(
         self,
         config: LocalServerConfig,
         reachable: bool,
         add: Callable[..., None],
-    ) -> tuple[dict[str, int | None] | None, Exception | None]:
+    ) -> tuple[dict[str, int | None] | None, Exception | None, bool, VaultbeatTrialExpiredError | None]:
         """The doctor's `data_roundtrip` row, and the per-kind counts it fetched.
 
-        Returns ``(counts, failure)`` for `_capability_report`: the counts when
-        they were had, else the reason they were not, so the report neither asks
-        twice nor makes the same doomed requests again.
+        Returns ``(counts, failure, roundtrip_ok, trial_expired)`` for
+        `_capability_report` and `_license_status`: the counts when they were
+        had, else the reason they were not, so the report neither asks twice
+        nor makes the same doomed requests again.
         """
         counts: dict[str, int | None] | None = None
         counts_failure: Exception | None = None
+        roundtrip_ok = False
+        trial_expired: VaultbeatTrialExpiredError | None = None
         if config.is_bound and reachable:
             try:
                 # 🔴 The cost of this block was the bug (2026-10-02, GitHub #9).
@@ -10036,8 +11817,10 @@ class VaultbeatLocalService:
                         "/ note log. Anything older than those windows is gone.",
                     )
                 else:
+                    roundtrip_ok = True
                     add("data_roundtrip", True, roundtrip_detail)
             except VaultbeatTrialExpiredError as error:
+                trial_expired = error
                 # Counts the digests already returned stay good whatever the
                 # sample step did after them (review R11 on #9); only when they
                 # were never had does the capability report need the reason.
@@ -10050,10 +11833,11 @@ class VaultbeatLocalService:
                 # broken and no data is lost; the fix is a purchase, not a repair.
                 add(
                     "data_roundtrip", False, str(error),
-                    hint="This is not a fault and nothing has been lost — your records "
-                    "are intact and still encrypted to this machine. Agent access has "
-                    "simply run out. Subscribe to Pro in the Vaultbeat iOS app "
-                    "(Settings → Membership) and this machine resumes with no re-pairing. "
+                    hint="This is not a fault and nothing has been lost - your records "
+                    "remain on your iPhone and end-to-end encrypted in your Vaultbeat "
+                    "account. Agent access has simply paused at trial end. Choose a Pro "
+                    f"plan ($9.99/mo, $29.99/yr, or $74.99 lifetime) in the Vaultbeat iOS "
+                    f"app ({MEMBERSHIP}) and this machine resumes with no re-pairing. "
                     "Re-running `bind` will not help.",
                 )
             except Exception as error:  # noqa: BLE001 — diagnostic surface, report everything
@@ -10069,7 +11853,7 @@ class VaultbeatLocalService:
                         "Wait 15 minutes and run the doctor once; if it then says the "
                         "token is not accepted, re-run `vaultbeat-apple-health bind`.",
                     )
-                    return counts, counts_failure
+                    return counts, counts_failure, roundtrip_ok, trial_expired
                 if not (isinstance(error, VaultbeatCloudError) and error.rejects_credentials):
                     # 🔴 Review V7 (2026-10-03): since the doctor probes ONE kind
                     # before the rest (R4), a single 503, 429 or dropped
@@ -10086,7 +11870,7 @@ class VaultbeatLocalService:
                         "this; if it keeps failing with the same error, report it at "
                         "github.com/Fino-wind/vaultbeat-apple-health.",
                     )
-                    return counts, counts_failure
+                    return counts, counts_failure, roundtrip_ok, trial_expired
                 add(
                     "data_roundtrip", False, f"{type(error).__name__}: {error}",
                     # The old wording sent the user to verify the row still
@@ -10105,7 +11889,7 @@ class VaultbeatLocalService:
                     "listed in the iOS app does not rule this out. If binding does not "
                     f"fix it, check the server is still listed ({AUTHORIZED_SERVERS}).",
                 )
-        return counts, counts_failure
+        return counts, counts_failure, roundtrip_ok, trial_expired
 
     # ── Client version freshness ─────────────────────────────────────────────
     #
@@ -10167,19 +11951,323 @@ class VaultbeatLocalService:
         if override is not None:
             if not override:
                 return installed, None, f"{installed} installed (could not reach PyPI to compare)"
-            if self._version_is_older(installed, override):
-                return installed, override, f"{installed} installed, {override} available"
-            return installed, override, f"{installed} installed (latest)"
+            clean_override = sanitize_app_version(override)
+            if clean_override is None:
+                return installed, None, f"{installed} installed (could not reach PyPI to compare)"
+            if self._version_is_older(installed, clean_override):
+                return installed, clean_override, f"{installed} installed, {clean_override} available"
+            return installed, clean_override, f"{installed} installed (latest)"
 
         try:
             with urllib.request.urlopen(self._PYPI_URL, timeout=5) as response:
-                latest = str(_json.load(response)["info"]["version"])
+                raw_latest = _json.load(response)["info"]["version"]
         except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
+            return installed, None, f"{installed} installed (could not reach PyPI to compare)"
+
+        latest = sanitize_app_version(raw_latest)
+        if latest is None:
             return installed, None, f"{installed} installed (could not reach PyPI to compare)"
 
         if self._version_is_older(installed, latest):
             return installed, latest, f"{installed} installed, {latest} available"
         return installed, latest, f"{installed} installed (latest)"
+
+    _APP_STORE_LOOKUP_URL = "https://itunes.apple.com/lookup?id=6759241985"
+
+    def _fetch_latest_ios_version(self) -> str | None:
+        """Fetch latest Vaultbeat iOS marketing version from Apple's iTunes Lookup API.
+
+        5s timeout, offline-safe -> `None`, `VAULTBEAT_IOS_FAKE_LATEST` test seam,
+        strict `^\\d+\\.\\d+(?:\\.\\d+)?$` validation (Anti-pattern 23). Mirrors
+        `_client_version_status` with zero extra runtime dependencies.
+        """
+        import http.client
+        import urllib.error
+        import urllib.request
+
+        override = os.getenv("VAULTBEAT_IOS_FAKE_LATEST")
+        if override is not None:
+            return sanitize_app_version(override) if override else None
+
+        try:
+            with urllib.request.urlopen(self._APP_STORE_LOOKUP_URL, timeout=5) as response:
+                data = json.loads(response.read(262_144))
+        except (
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            ValueError,
+            OSError,
+        ):
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        results = data.get("results")
+        if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+            return None
+        return sanitize_app_version(results[0].get("version"))
+
+    async def _fetch_producers_live(self, config: LocalServerConfig) -> dict[str, Any] | None:
+        """Live, uncached query to `GET /mcp-sync?fields=producers` (never persisted)."""
+        client = self._client(config)
+        fn = getattr(client, "sync_producers", None)
+        if not callable(fn):
+            return None
+        try:
+            raw = await fn(config.server_token or "")
+        except Exception:  # noqa: BLE001 — live diagnostic probe must never fail doctor
+            return None
+        return sanitize_producers_payload(raw)
+
+    @classmethod
+    def _owner_app_is_current(
+        cls,
+        producers: dict[str, Any] | None,
+        app_store_latest: str | None,
+    ) -> bool:
+        """Strict guardrail (#115/#116/#117) for suppressing `possibly_needs_newer_app`.
+
+        Returns True ONLY when `owner_app_versions` is non-empty,
+        `owner_has_unversioned` is strictly False, `app_store_latest` is valid,
+        and `min(owner_app_versions) >= app_store_latest` (numeric semver tuple,
+        never `max`).
+        """
+        clean = sanitize_producers_payload(producers)
+        latest_tuple = parse_semver_tuple(app_store_latest) if app_store_latest else None
+        if clean is None or latest_tuple is None or clean["owner_has_unversioned"] is not False:
+            return False
+        versions = sanitize_app_versions(clean["owner_app_versions"])
+        tuples = [t for v in versions if (t := parse_semver_tuple(v)) is not None]
+        return bool(tuples) and min(tuples) >= latest_tuple
+
+    @staticmethod
+    def _unavailable_ios_app_block(
+        message: str, *, app_store_latest: str | None = None
+    ) -> dict[str, Any]:
+        return {
+            "status": "unavailable",
+            "owner_app_versions": [],
+            "owner_has_unversioned": False,
+            "partner_shared": False,
+            "partner_app_versions": [],
+            "partner_has_unversioned": False,
+            "app_store_latest": app_store_latest,
+            "message": message,
+        }
+
+    @staticmethod
+    def _describe_partner_ios_app(
+        partner_shared: bool,
+        partner_versions: list[str],
+        partner_has_unversioned: bool,
+        latest: str | None,
+        latest_tuple: tuple[int, int, int] | None,
+    ) -> tuple[bool, str | None]:
+        """Return `(partner_needs_update, sentence_or_None)` in pure ASCII."""
+        if not partner_shared:
+            return False, None
+        if not partner_versions:
+            if partner_has_unversioned:
+                return False, (
+                    "Your partner's Vaultbeat iOS app version was not reported "
+                    "(unversioned pre-1.2.9 build or stale push registration)."
+                )
+            return False, (
+                "Your partner's Vaultbeat iOS app version has not been reported yet "
+                "(no production push registration)."
+            )
+        p_tuples = [t for v in partner_versions if (t := parse_semver_tuple(v)) is not None]
+        p_min_ver = partner_versions[0]
+        p_min_tuple = min(p_tuples)
+        p_joined = ", ".join(partner_versions)
+        unver_note = " (plus an unversioned registration)" if partner_has_unversioned else ""
+        if latest is None or latest_tuple is None:
+            return False, f"Your partner's Vaultbeat iOS app reported {p_joined}{unver_note}."
+        if p_min_tuple < latest_tuple:
+            if len(set(p_tuples)) > 1:
+                lead = (
+                    f"Your partner's Vaultbeat iOS app has devices on {p_joined} "
+                    f"(oldest {p_min_ver}) while {latest} is available on the App Store"
+                )
+            else:
+                lead = (
+                    f"Your partner's Vaultbeat iOS app is on {p_min_ver} "
+                    f"while {latest} is available on the App Store"
+                )
+            return True, (
+                f"{lead}{unver_note}. Updating your partner's app on their iPhone "
+                "enables newer shared data types."
+            )
+        if partner_has_unversioned:
+            return False, (
+                f"Your partner's Vaultbeat iOS app is on {p_joined} "
+                f"(at or above App Store {latest}), plus an unversioned registration."
+            )
+        if p_min_tuple > latest_tuple:
+            return False, (
+                f"Your partner's Vaultbeat iOS app is on {p_joined} "
+                f"(App Store latest is {latest})."
+            )
+        return False, f"Your partner's Vaultbeat iOS app is up to date ({p_joined})."
+
+    @staticmethod
+    def _classify_owner_ios_app(
+        owner_versions: list[str],
+        owner_unver: bool,
+        latest: str | None,
+        latest_tuple: tuple[int, int, int] | None,
+        partner_outdated: bool,
+    ) -> tuple[str, str]:
+        """Classify owner iOS app status and build pure-ASCII owner message."""
+        unver_tail = (
+            " An unversioned device registration (pre-1.2.9 or stale push row) is also present."
+            if owner_unver
+            else ""
+        )
+        if not owner_versions:
+            lead = (
+                "Your Vaultbeat iOS app version was not reported "
+                "(registered device row has no version - pre-1.2.9 install or stale push row)."
+                if owner_unver
+                else "No production Vaultbeat iOS app version has been reported for your account "
+                "yet (no production push registration found)."
+            )
+            store = (
+                f" Latest App Store release is {latest}."
+                if latest
+                else " Could not reach the App Store to check the latest release."
+            )
+            return "not_reported", f"{lead}{store}"
+
+        tuples = [t for v in owner_versions if (t := parse_semver_tuple(v)) is not None]
+        min_ver = owner_versions[0]
+        min_tuple = min(tuples)
+        joined = ", ".join(owner_versions)
+        is_split = len(set(tuples)) > 1
+
+        if latest is None or latest_tuple is None:
+            if is_split:
+                return "split_versions", (
+                    f"Multiple Vaultbeat iOS app versions reported across your devices ({joined}); "
+                    "could not reach the App Store to compare against the latest release."
+                    f"{unver_tail}"
+                )
+            return "unavailable", (
+                f"Observed Vaultbeat iOS app {joined} on your account, but could not reach "
+                f"the App Store to compare against the latest release.{unver_tail}"
+            )
+        if is_split:
+            cmp_note = (
+                f"oldest is {min_ver} while {latest} is available on the App Store"
+                if min_tuple < latest_tuple
+                else f"all are at or above App Store {latest}"
+            )
+            return "split_versions", (
+                f"Multiple Vaultbeat iOS app versions reported across your devices ({joined}); "
+                f"{cmp_note}.{unver_tail}"
+            )
+        if min_tuple < latest_tuple:
+            return "update_available", (
+                f"Your Vaultbeat iOS app is on {min_ver} while {latest} is available on the "
+                f"App Store (update in the App Store).{unver_tail}"
+            )
+        if owner_unver:
+            return "split_versions", (
+                f"Your Vaultbeat iOS app reported {min_ver} (App Store latest is {latest}), "
+                "alongside an unversioned device registration (pre-1.2.9 or stale push row)."
+            )
+        if partner_outdated:
+            return (
+                "update_available",
+                f"Your Vaultbeat iOS app is up to date ({min_ver}; no update needed on your iPhone).",
+            )
+        if min_tuple > latest_tuple:
+            return (
+                "up_to_date",
+                f"Your Vaultbeat iOS app is on {min_ver} (App Store latest is {latest}).",
+            )
+        return (
+            "up_to_date",
+            f"Your Vaultbeat iOS app is up to date ({min_ver}, matches App Store {latest}).",
+        )
+
+    @classmethod
+    def _ios_app_status(
+        cls,
+        producers: dict[str, Any] | None,
+        app_store_latest: str | None,
+    ) -> dict[str, Any]:
+        """Build the informational `ios_app` block for `vaultbeat_doctor` (RFC v2).
+
+        All wording is generated locally in pure ASCII from validated semver
+        strings only (Anti-pattern 23) and never infers HealthKit permissions or
+        local dev build numbers from a marketing version (Invariant 57).
+        """
+        latest = sanitize_app_version(app_store_latest)
+        latest_tuple = parse_semver_tuple(latest) if latest else None
+        clean = sanitize_producers_payload(producers)
+        if clean is None:
+            tail = (
+                f"Latest App Store release is {latest}."
+                if latest
+                else "Could not reach the App Store to check the latest release."
+            )
+            return cls._unavailable_ios_app_block(
+                "Could not fetch installed iOS app versions from the Vaultbeat cloud "
+                f"(the cloud deployment may not support this check yet). {tail}",
+                app_store_latest=latest,
+            )
+
+        owner_versions: list[str] = clean["owner_app_versions"]
+        owner_unver: bool = clean["owner_has_unversioned"]
+        partner_shared: bool = clean["partner_shared"]
+        partner_versions: list[str] = clean["partner_app_versions"]
+        partner_unver: bool = clean["partner_has_unversioned"]
+        partner_outdated, partner_msg = cls._describe_partner_ios_app(
+            partner_shared, partner_versions, partner_unver, latest, latest_tuple
+        )
+        status, owner_msg = cls._classify_owner_ios_app(
+            owner_versions, owner_unver, latest, latest_tuple, partner_outdated
+        )
+        message = f"{owner_msg} {partner_msg}" if partner_msg else owner_msg
+        return {
+            "status": status,
+            "owner_app_versions": owner_versions,
+            "owner_has_unversioned": owner_unver,
+            "partner_shared": partner_shared,
+            "partner_app_versions": partner_versions,
+            "partner_has_unversioned": partner_unver,
+            "app_store_latest": latest,
+            "message": message,
+        }
+
+    async def _check_ios_app_status(
+        self,
+        config: LocalServerConfig,
+        *,
+        roundtrip_ok: bool,
+        add: Callable[..., None],
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Run live `ios_app` check ONLY when `roundtrip_ok` is True (always `ok: True`)."""
+        if not roundtrip_ok:
+            if not config.is_bound:
+                return None, False
+            return (
+                self._unavailable_ios_app_block(
+                    "Skipped because the cloud round-trip did not complete."
+                ),
+                False,
+            )
+        producers, app_store_latest = await asyncio.gather(
+            self._fetch_producers_live(config),
+            asyncio.to_thread(self._fetch_latest_ios_version),
+        )
+        ios_app = self._ios_app_status(producers, app_store_latest)
+        # Informational only: an older iOS app, unversioned pre-1.2.9 push row,
+        # or offline App Store lookup must never turn `doctor.ok` to False.
+        add("ios_app", True, ios_app["message"])
+        return ios_app, self._owner_app_is_current(producers, app_store_latest)
 
     # Metric kinds that only exist from a given iOS release onward. A tool whose
     # backing kind predates the user's app returns nothing — with no error, which
@@ -10191,18 +12279,18 @@ class VaultbeatLocalService:
     # affected, and it would mean changing the payload shape, which is the one
     # thing the wire contract most wants left alone.
     KIND_MIN_APP_RELEASE: ClassVar[dict[str, str]] = {
-        "strength": "2026-07-19",
-        "food": "2026-07-20",
-        "vo2max": "2026-07-20",
-        "basal_energy": "2026-07-21",
-        "hrv_hourly": "2026-07-22",
-        # The sex / age / height profile (GitHub #14): first uploaded by 1.2.9,
-        # live on the App Store 2026-10-05. A release, for the reason below.
+        "strength": "1.2.1",
+        "food": "1.2.1",
+        "vo2max": "1.2.1",
+        "basal_energy": "1.2.1",
+        "hrv_hourly": "1.2.1",
+        # The sex / age / height profile (GitHub #14): first uploaded by 1.2.9.
         "profile": "1.2.9",
-        # A release, not a date: the first app that reads Apple Health's State of
-        # Mind and uploads it (GitHub #13). Moods an agent logs exist from the
-        # moment the server is deployed, whatever the app.
+        # First app that reads Apple Health's State of Mind and uploads it (GitHub #13).
+        # Moods an agent logs exist from the moment the server is deployed, whatever the app.
         "state_of_mind": "1.3.0",
+        # First app that pulls, re-seals, and writes back AI sexual activity entries (#38, #150).
+        "sexual_activity": "1.3.2",
     }
 
     #: Records the doctor's round trip decrypts. More than one so that a single
@@ -10348,6 +12436,7 @@ class VaultbeatLocalService:
         *,
         counts: dict[str, int | None] | None = None,
         failure: Exception | None = None,
+        suppress_app_age_hint: bool = False,
     ) -> dict[str, Any]:
         """Which metric kinds actually have data for this account, and which
         tools are consequently dead weight.
@@ -10397,7 +12486,11 @@ class VaultbeatLocalService:
             else:
                 (present if counts.get(kind) else absent).append(kind)
 
-        gated = {k: v for k, v in self.KIND_MIN_APP_RELEASE.items() if k in absent}
+        gated = (
+            {}
+            if suppress_app_age_hint
+            else {k: v for k, v in self.KIND_MIN_APP_RELEASE.items() if k in absent}
+        )
         report: dict[str, Any] = {
             "available": True,
             "kinds_with_data": present,
@@ -10440,30 +12533,35 @@ class VaultbeatLocalService:
             # server yet". Measured that day: a freshly bound server held 4 of 18
             # kinds and stayed there until the owner tapped Re-sync by hand.
             "note": (
-                "Empty kinds listed under possibly_needs_newer_app have four possible "
+                "Empty kinds listed under possibly_needs_newer_app have several possible "
                 "causes, in the order worth checking: (1) this MCP server was bound "
                 "recently and your history has not finished sealing for it - each "
                 "server gets its own encrypted copy, so a new one starts empty and "
                 f"fills in; open the app and tap {RESYNC}, then re-run this check "
                 "in a few minutes. "
-                "(2) the app is older than the stated date for that kind. (3) Apple "
+                "(2) the account has no active membership or live trial, so from app "
+                "1.2.9 the phone uploads nothing new (on 1.2.8 and earlier Free and "
+                "the trial upload only the last 7 days). "
+                "(3) the app is older than the stated version for that kind. (4) Apple "
                 "Health access for the kind was never granted - a read denial is "
                 "invisible to the app, so it looks identical to having no data; "
-                f"recover via {HEALTH_ACCESS}. (4) it "
-                "genuinely has not been recorded yet."
+                f"recover via {HEALTH_ACCESS}. (5) a sensitive or partner sharing toggle "
+                "is off in the app. (6) it genuinely has not been recorded yet."
             )
             if gated
             # ⚠️ Until 2026-10-02 everything that was not `gated` read "Every kind
             # has data" — including an account with no water or no workouts at
-            # all, whose empty kinds are simply not ones an app date explains.
+            # all, whose empty kinds are simply not ones an app version explains.
             else (
                 "Kinds under kinds_without_data have nothing sealed for this server. "
-                "Three possible causes, in the order worth checking: (1) this MCP "
+                "Possible causes, in the order worth checking: (1) this MCP "
                 "server was bound recently and your history has not finished sealing "
                 f"for it; open the app and tap {RESYNC}, then re-run this check in a "
-                "few minutes. (2) Apple Health access for the kind was never granted "
-                f"- recover via {HEALTH_ACCESS}. (3) it genuinely has not been "
-                "recorded yet."
+                "few minutes. (2) the account has no active membership or live trial, "
+                "so from app 1.2.9 the phone uploads nothing new. (3) Apple Health "
+                f"access for the kind was never granted - recover via {HEALTH_ACCESS}. "
+                "(4) a sensitive or partner sharing toggle is off in the app. "
+                "(5) it genuinely has not been recorded yet."
             )
             if absent
             else "Every kind this server knows about has data.",
@@ -10636,7 +12734,14 @@ class VaultbeatLocalService:
         return demo_status(bound=bound) if self._demo else {}
 
     def _client(self, config: LocalServerConfig) -> CloudClientProtocol:
-        return self._cloud_client or VaultbeatCloudClient(config.api_base_url)
+        if self._cloud_client is not None:
+            return self._cloud_client
+        base_url = config.api_base_url.rstrip("/")
+        client = self._clients_by_base_url.get(base_url)
+        if client is None:
+            client = VaultbeatCloudClient(base_url)
+            self._clients_by_base_url[base_url] = client
+        return client
 
     @staticmethod
     def _decrypt_row(row: dict[str, Any], config: LocalServerConfig) -> DecryptedRecord:

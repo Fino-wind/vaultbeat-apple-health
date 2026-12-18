@@ -83,7 +83,7 @@ class LocalServerConfig:
     server_token: str | None = None
     http_token: str | None = None
     # Owner identity carried through the bind handshake (bind handshake), so the
-    # agent write path can seal an owner_user envelope (owner can read its own AI's writes;
+    # agent write path can seal an owner_user envelope (the account holder can read their own AI's writes;
     # addressed by owner_user_id, sealed to owner_public_key_base64) and stamp a valid
     # source_device_id. All nullable: a legacy/partner-less bind, or a user with no
     # identity/device row, simply binds without them.
@@ -122,7 +122,13 @@ def now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def write_secret_file(path: Path, text: str, *, harden_parent: bool = False) -> None:
+def write_secret_file(
+    path: Path,
+    text: str,
+    *,
+    harden_parent: bool = False,
+    mtime: float | None = None,
+) -> None:
     """Atomically write `text` to `path` as an owner-only (0600) file.
 
     Opens with O_CREAT|O_EXCL at mode 0600 so the bytes never momentarily exist
@@ -133,7 +139,9 @@ def write_secret_file(path: Path, text: str, *, harden_parent: bool = False) -> 
     its own complete bytes, last writer wins. When `harden_parent` is set the
     immediate parent directory is forced to 0700 — only safe for directories we
     own (the config dir), never for a user-chosen output path whose directory
-    mode we must not mutate.
+    mode we must not mutate. When `mtime` is given, `os.utime` is applied to
+    the temp file BEFORE `os.replace` so `path` is published atomically with
+    its final `st_mtime_ns` already set.
     """
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,11 +152,13 @@ def write_secret_file(path: Path, text: str, *, harden_parent: bool = False) -> 
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(text)
+        os.chmod(temp_path, 0o600)
+        if mtime is not None:
+            os.utime(temp_path, (mtime, mtime))
+        os.replace(temp_path, path)
     except BaseException:
         temp_path.unlink(missing_ok=True)
         raise
-    os.replace(temp_path, path)
-    os.chmod(path, 0o600)
 
 
 def _keychain_username(config_path: Path) -> str:
@@ -240,8 +250,7 @@ def _key_lookup_diagnosis(config_path: Path) -> str:
     reader's next move — delete it and start over — is the single most
     destructive action available here: the key usually lives OUTSIDE that file,
     so removing it mints a new identity and orphans every envelope already
-    sealed to the old one (see `ensure_initialized`, and the 8721 envelopes it
-    documents).
+    sealed to the old one (see `ensure_initialized`).
 
     Reporting the LAYER, never the value. And every probe is individually
     guarded: this runs on the error path, so a failure inside the diagnosis
@@ -537,13 +546,14 @@ class ConfigStore:
         # overwrite it, and that write is the single most destructive thing in
         # this codebase.
         #
-        # 🔴 What it costs when it goes wrong, measured: on 2026-08-10 this
-        # function ran on fino with the Keychain still holding the key behind
-        # `a3c145ff9279`. It minted `2be19c3d72d0`, saved, and the old private
-        # key ceased to exist anywhere on earth. The 8721 envelopes sealed to
-        # the old one are unreadable by anyone, permanently — and her phone kept
-        # adding to them for a day afterwards. Invariant 54 (a) is about
-        # destroying a TOKEN (a re-bind gets it back); this destroys the KEY.
+        # 🔴 What it costs when it goes wrong: if this function runs while the
+        # Keychain still holds an existing private key, minting a replacement
+        # keypair and calling `save()` overwrites that Keychain entry and the
+        # old private key ceases to exist anywhere on earth. Every existing
+        # envelope sealed to the old public key becomes permanently unreadable,
+        # and paired devices keep sealing to it until re-paired. Invariant 54
+        # (a) is about destroying a TOKEN (a re-bind gets it back); this
+        # destroys the KEY.
         #
         # A missing config with a surviving Keychain entry is not an
         # uninitialised install — it is an install that lost one file, and the

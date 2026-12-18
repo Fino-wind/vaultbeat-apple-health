@@ -90,6 +90,101 @@ def test_errors_carry_codes_we_wrote_but_never_free_text(monkeypatch: pytest.Mon
     assert calls["soft_fail"]["ok"] is False and calls["soft_fail"]["error_code"] == "mixed_owners"
     assert "error_code" not in calls["free_text_error"], "free text must not pass as a code"
     assert calls["boom"]["ok"] is False
+    assert calls["boom"]["error_code"] == "unexpected_tool_error"
+
+
+def test_failed_tools_emit_safe_non_pii_error_codes_across_sync_async_and_sdk_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every `ok=False` call carries a safe identifier `error_code` without
+    leaking exception messages, user arguments, or health data."""
+    from vaultbeat_mcp_local.client import (
+        VaultbeatBlobOwnerConflictError,
+        VaultbeatCloudError,
+    )
+    from vaultbeat_mcp_local.mcp_server import _surface_wrap
+    from vaultbeat_mcp_local.service import VaultbeatArgumentRefusedError
+
+    sender = _Capture()
+    monkeypatch.setattr(telemetry_module, "telemetry_disabled_reason", lambda *, demo: None)
+    telemetry = Telemetry(account_id=lambda: "acct-uuid", demo=False, transport="stdio", sender=sender)
+    server = MCPServer("t", middleware=[PostHogMiddleware(telemetry)])
+
+    @server.tool()
+    @_surface_wrap
+    async def cloud_coded(note: str) -> dict[str, Any]:
+        raise VaultbeatCloudError(f"opaque {SECRET}", status_code=429, code="rate_limited")
+
+    @server.tool()
+    @_surface_wrap
+    async def cloud_http_only(note: str) -> dict[str, Any]:
+        raise VaultbeatCloudError(f"upstream {SECRET}", status_code=503)
+
+    @server.tool()
+    @_surface_wrap
+    async def cloud_owner_conflict(note: str) -> dict[str, Any]:
+        raise VaultbeatBlobOwnerConflictError()
+
+    @server.tool()
+    @_surface_wrap
+    async def bad_arg(note: str) -> dict[str, Any]:
+        raise VaultbeatArgumentRefusedError(f"rejected {SECRET}")
+
+    @server.tool()
+    @_surface_wrap
+    def sync_crash(count: int) -> dict[str, Any]:
+        raise ValueError(f"sync crash {SECRET}")
+
+    _run(
+        server,
+        [
+            ("cloud_coded", {"note": SECRET}),
+            ("cloud_http_only", {"note": SECRET}),
+            ("cloud_owner_conflict", {"note": SECRET}),
+            ("bad_arg", {"note": SECRET}),
+            ("sync_crash", {"count": 1}),
+            ("sync_crash", {"count": SECRET}),  # Pydantic argument validation failure
+            ("missing_tool", {}),
+        ],
+    )
+
+    blob = json.dumps(sender.events)
+    assert SECRET not in blob, "exception message or invalid argument leaked into telemetry"
+
+    tool_events = [e["properties"] for e in sender.events if e["event"] == "mcp_tool_called"]
+    assert len(tool_events) == 7
+
+    by_tool_list: dict[str, list[dict[str, Any]]] = {}
+    for props in tool_events:
+        by_tool_list.setdefault(props["tool"], []).append(props)
+
+    assert by_tool_list["cloud_coded"][0]["ok"] is False
+    assert by_tool_list["cloud_coded"][0]["error_code"] == "rate_limited"
+    assert by_tool_list["cloud_coded"][0]["error_type"] == "VaultbeatCloudError"
+
+    assert by_tool_list["cloud_http_only"][0]["ok"] is False
+    assert by_tool_list["cloud_http_only"][0]["error_code"] == "http_503"
+    assert by_tool_list["cloud_http_only"][0]["error_type"] == "VaultbeatCloudError"
+
+    assert by_tool_list["cloud_owner_conflict"][0]["ok"] is False
+    assert by_tool_list["cloud_owner_conflict"][0]["error_code"] == "blob_owner_conflict"
+    assert by_tool_list["cloud_owner_conflict"][0]["error_type"] == "VaultbeatBlobOwnerConflictError"
+
+    assert by_tool_list["bad_arg"][0]["ok"] is False
+    assert by_tool_list["bad_arg"][0]["error_code"] == "vaultbeat_argument_refused_error"
+    assert by_tool_list["bad_arg"][0]["error_type"] == "VaultbeatArgumentRefusedError"
+
+    # First sync_crash call ran in worker thread and raised ValueError;
+    # second sync_crash call failed Pydantic argument validation before body ran.
+    assert by_tool_list["sync_crash"][0]["ok"] is False
+    assert by_tool_list["sync_crash"][0]["error_code"] == "value_error"
+    assert by_tool_list["sync_crash"][0]["error_type"] == "ValueError"
+
+    assert by_tool_list["sync_crash"][1]["ok"] is False
+    assert by_tool_list["sync_crash"][1]["error_code"] == "invalid_arguments"
+
+    assert by_tool_list["missing_tool"][0]["ok"] is False
+    assert by_tool_list["missing_tool"][0]["error_code"] == "unknown_tool"
 
 
 def test_an_unconfirmed_write_is_counted_without_what_was_written(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,6 +220,8 @@ def test_opt_out_switches(monkeypatch: pytest.MonkeyPatch, env: str, value: str)
 
 
 def test_demo_and_pytest_are_always_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VAULTBEAT_TELEMETRY", raising=False)
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
     assert telemetry_module.telemetry_disabled_reason(demo=False) == "running under pytest"
     monkeypatch.delitem(__import__("sys").modules, "pytest", raising=False)
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)

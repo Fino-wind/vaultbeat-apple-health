@@ -53,7 +53,7 @@ from pathlib import Path
 
 REPO = Path.cwd()
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
-BARK_URL = "https://push.globaltop.top/push"
+BARK_URL = os.environ.get("BARK_URL", "").strip()
 MCP_SERVER_KEY = "vaultbeat-health"  # the name users give it in `claude mcp add`
 STALE_CLAIM_S = 48 * 3600
 MAX_CANDIDATES = 200
@@ -66,17 +66,17 @@ def git(*args: str) -> str:
 
 
 def pyproject_field(text: str, key: str) -> str:
-    m = re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.M)
+    m = re.search(rf'^{key}\s*=\s*"([^"]+)"', text, re.MULTILINE)
     if not m:
         raise SystemExit(f"FAIL: no `{key}` in pyproject.toml")
     return m.group(1)
 
 
 def pyproject_url(text: str, key: str) -> str | None:
-    block = re.search(r"^\[project\.urls\]\n(.*?)(?:^\[|\Z)", text, re.M | re.S)
+    block = re.search(r"^\[project\.urls\]\n(.*?)(?:^\[|\Z)", text, re.MULTILINE | re.DOTALL)
     if not block:
         return None
-    m = re.search(rf'^{key}\s*=\s*"([^"]+)"', block.group(1), re.M)
+    m = re.search(rf'^{key}\s*=\s*"([^"]+)"', block.group(1), re.MULTILINE)
     return m.group(1) if m else None
 
 
@@ -94,20 +94,21 @@ def fetch(url: str) -> bytes | None:
 
 def notify(title: str, body: str) -> None:
     print(f"ALERT: {title}\n{body}")
-    key = os.environ.get("BARK_KEY")
-    if DRY_RUN or not key:
-        print("(Bark not sent: dry run or no BARK_KEY)")
+    key = os.environ.get("BARK_KEY", "").strip()
+    url = os.environ.get("BARK_URL", "").strip() or BARK_URL
+    if DRY_RUN or not key or not url:
+        print("(Bark not sent: dry run or missing BARK_KEY/BARK_URL)")
         return
     payload = json.dumps(
-        {"device_key": key, "title": title, "body": body, "group": "MCP 发版守卫"},
+        {"device_key": key, "title": title, "body": body, "group": "MCP Release Guard"},
         ensure_ascii=False,
     ).encode()
     req = urllib.request.Request(
-        BARK_URL, data=payload, headers={"Content-Type": "application/json; charset=utf-8"}
+        url, data=payload, headers={"Content-Type": "application/json; charset=utf-8"}
     )
     try:
         urllib.request.urlopen(req, timeout=20).read()
-    except Exception as e:  # the alert failing must not hide the original problem
+    except Exception as e:  # noqa: BLE001 — the alert failing must not hide the original problem
         print(f"(Bark send failed: {type(e).__name__})")
 
 
@@ -155,7 +156,7 @@ def commits_claiming(version: str) -> list[str]:
             text = git("show", f"{sha}:pyproject.toml")
         except subprocess.CalledProcessError:
             break
-        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
         if not m or m.group(1) != version:
             break
         found.append(sha)
@@ -225,9 +226,9 @@ def main() -> int:
     }
     if server and server_versions != {version}:
         notify(
-            f"{name}: server.json 没跟上",
-            f"pyproject 是 {version}，server.json 写的是 {sorted(server_versions)}。"
-            "改两个 version 字段 → mcp-publisher publish → 再 commit。",
+            f"{name}: server.json version mismatch",
+            f"pyproject.toml is {version}, but server.json lists {sorted(server_versions)}. "
+            "Update both version fields, run `mcp-publisher publish`, then commit.",
         )
         problems += 1
 
@@ -236,7 +237,7 @@ def main() -> int:
     if tag_exists:
         has_release = subprocess.run(
             ["gh", "release", "view", tag, "--json", "tagName"],
-            cwd=REPO, capture_output=True, text=True,
+            cwd=REPO, check=False, capture_output=True, text=True,
         ).returncode == 0
         if has_release:
             print(f"OK: {tag} and its Release already exist — nothing to do")
@@ -248,9 +249,9 @@ def main() -> int:
         age = time.time() - int(git("show", "-s", "--format=%ct", claimed[0]).strip()) if claimed else 0
         if event == "schedule" and age > STALE_CLAIM_S:
             notify(
-                f"{name}: 公开 repo 说 {version}，PyPI 上没有",
-                f"main 从 {int(age // 3600)} 小时前起就写着 {version}，但 PyPI 查不到这个版本。"
-                "要么发布失败了，要么忘了发。",
+                f"{name}: public repo claims {version}, missing on PyPI",
+                f"main has listed {version} for {int(age // 3600)} hours, but PyPI does not have it. "
+                "The publish either failed or was skipped.",
             )
             return 1
         print(f"OK: {version} is not on PyPI yet — nothing to release")
@@ -263,9 +264,9 @@ def main() -> int:
     match = next((sha for sha in candidates if commit_src_hashes(sha) == target), None)
     if match is None:
         notify(
-            f"{name} {version}: 找不到跟 PyPI 一致的 commit",
-            f"PyPI 上 {version} 的 src/ 跟 main 上任何一个写着 {version} 的 commit 都对不上。"
-            "说明发布用的代码没提交，或者提交后又改了。没有打 tag，需要人看。",
+            f"{name} {version}: no commit matches PyPI sdist",
+            f"PyPI {version} src/ does not match any commit on main claiming {version}. "
+            "Published code may be uncommitted or modified afterwards. No tag created; inspect manually.",
         )
         return 1
 

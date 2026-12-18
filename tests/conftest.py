@@ -55,6 +55,7 @@ def no_pypi_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     """
 
     monkeypatch.setenv("VAULTBEAT_MCP_FAKE_LATEST", "")
+    monkeypatch.setenv("VAULTBEAT_IOS_FAKE_LATEST", "")
 
 
 @pytest.fixture(autouse=True)

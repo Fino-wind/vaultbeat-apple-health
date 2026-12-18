@@ -3,7 +3,6 @@
 #
 # For the MCP repo, the source of truth is the Vaultbeat monorepo's
 # mcp-local-server/.github/ — it reaches the public repo through the export.
-# memepouch-community carries an identical copy.
 #
 # Why this exists: GitHub's own notification mail for this account lands in an
 # inbox nobody reads, so an outside user's post could sit for weeks unseen.
@@ -34,6 +33,7 @@ jobs:
       - name: Send Bark push
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
           EVENT: ${{ github.event_name }}
           REPO: ${{ github.event.repository.name }}
           NUMBER: ${{ github.event.issue.number || github.event.discussion.number }}
@@ -49,23 +49,27 @@ jobs:
           event, repo = e.get("EVENT", ""), e["REPO"]
           number = e.get("NUMBER") or "test"
           headline = {
-              "issues": f"{repo} 新 issue #{number}",
-              "discussion": f"{repo} 新讨论 #{number}",
-              "discussion_comment": f"{repo} 讨论 #{number} 有新回复",
-          }.get(event, f"{repo} 测试推送")
-          lines = [e.get("TITLE") or "（workflow_dispatch 测试推送）"]
+              "issues": f"{repo} new issue #{number}",
+              "discussion": f"{repo} new discussion #{number}",
+              "discussion_comment": f"{repo} discussion #{number} new reply",
+          }.get(event, f"{repo} test push")
+          lines = [e.get("TITLE") or "(workflow_dispatch test push)"]
           reply = " ".join((e.get("REPLY") or "").split())
           if reply:
-              lines.append(reply[:140] + ("…" if len(reply) > 140 else ""))
+              lines.append(reply[:140] + ("..." if len(reply) > 140 else ""))
           lines.append(f"— {e.get('AUTHOR') or 'manual'}")
           print(json.dumps({
               "device_key": e["BARK_KEY"],
               "title": headline,
               "body": "\n".join(lines),
-              "group": "GitHub 社区",
+              "group": "GitHub Community",
               "url": e.get("URL") or e["RUN_URL"],
           }, ensure_ascii=False))
           PY
+          if [ -z "${BARK_URL:-}" ] || [ -z "${BARK_KEY:-}" ]; then
+            echo "(Bark not sent: missing BARK_URL or BARK_KEY secret)"
+            exit 0
+          fi
           curl -fsS --max-time 20 --retry 3 --retry-all-errors \
             -H 'Content-Type: application/json; charset=utf-8' \
-            --data-binary @payload.json https://push.globaltop.top/push
+            --data-binary @payload.json "$BARK_URL"

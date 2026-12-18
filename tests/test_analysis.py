@@ -201,7 +201,7 @@ def test_an_empty_window_refuses_rather_than_comparing_against_zero() -> None:
 
 
 def test_compare_says_nothing_about_which_window_is_better() -> None:
-    """The line from `CLAUDE.md`: we give numbers, the agent and the user decide."""
+    """The rule from `AGENTS.md`: we give numbers, the agent and the user decide."""
 
     result = compare_periods(
         _days(("2026-08-10", 90.0)), _days(("2026-08-01", 50.0)), SPEC

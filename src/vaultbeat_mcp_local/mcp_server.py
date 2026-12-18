@@ -1,22 +1,29 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import hmac
 import inspect
 import ipaddress
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import date as _date
 from datetime import timedelta
 from typing import Any, TypeVar, cast
 
 from vaultbeat_mcp_local import __version__
 from vaultbeat_mcp_local.app_paths import HEALTH_ACCESS, RESYNC
+from vaultbeat_mcp_local.client import VaultbeatTrialExpiredError
 from vaultbeat_mcp_local.demo import demo_enabled
 from vaultbeat_mcp_local.demo_watermark import watermark_demo_result
-from vaultbeat_mcp_local.prompts import register_prompts, server_instructions
+from vaultbeat_mcp_local.prompts import (
+    format_trial_expired_markdown,
+    register_prompts,
+    server_instructions,
+    trial_expired_structured_payload,
+)
 from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT, VaultbeatLocalService, compact_food_day
-from vaultbeat_mcp_local.store import ConfigStore
+from vaultbeat_mcp_local.store import ConfigError, ConfigStore
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -43,10 +50,11 @@ _SERIES_CATALOG_NOTE = (
     "trend / compare / correlate need. Sleep is here as numbers (duration, bedtime, "
     "wake, stage minutes and shares, awakenings, sleep vitals); the night-by-night "
     "picture — naps, recording source, unworn or stage-less nights — is "
-    "`get_sleep_nights`. Kinds that are not here at all (workouts, strength sets, "
-    "food, notes, symptoms, states of mind, menstrual cycle) are richer than one number and are read "
-    "with their own `get_*` tool — their absence from this list is a design choice, "
-    "not missing data."
+    "`get_sleep_nights`. Opt-in basal body temperature is here as `basal_body_temp_c`, "
+    "while cycle flow and reproductive events stay on `get_menstrual_cycle`. Kinds "
+    "that are richer than one number per day (workouts, strength sets, food, notes, "
+    "symptoms, states of mind, sexual activity, menstrual cycle events) are read with their own `get_*` "
+    "tool — their absence from this list is a design choice, not missing data."
 )
 
 
@@ -197,7 +205,7 @@ def _annotate_access(result: Any, service: VaultbeatLocalService) -> Any:
     config or Keychain I/O.
     """
 
-    if not isinstance(result, dict) or "access" in result or "access_note" in result:
+    if not isinstance(result, dict) or "access" in result or "access_note" in result or "license" in result:
         return result
     binding = result.get("binding")
     if isinstance(binding, dict) and "access" in binding:
@@ -262,8 +270,32 @@ def _surfaced(error: Exception) -> Exception:
     return ToolError(str(error) or type(error).__name__)
 
 
+def _trial_expired_soft_refusal(error: VaultbeatTrialExpiredError) -> Any:
+    """Turn `VaultbeatTrialExpiredError` into a non-error Markdown upgrade card (#129).
+
+    Every tool in this server declares `-> dict[str, Any]`, so MCP SDK 2.x
+    validates `CallToolResult.structured_content` against `dict[str, Any]` when
+    `is_error=False`. Returning a bare `str` or a `CallToolResult` without
+    `structured_content` fails Pydantic output validation and turns into an
+    opaque `isError=True` crash. Carrying the friendly Markdown card in
+    `content` alongside the schema-valid `structured_content` dict keeps
+    `is_error=False` (no red-box client error) while keeping PostHog's
+    `error_code="trial_expired"` telemetry intact.
+    """
+
+    from mcp.types import CallToolResult, TextContent
+
+    return CallToolResult(
+        content=[TextContent(type="text", text=format_trial_expired_markdown(error.trial_ended_at))],
+        structured_content=trial_expired_structured_payload(error.trial_ended_at),
+        is_error=False,
+    )
+
+
 def _surface_wrap(function: _F) -> _F:
-    """Wrap one tool so our own exceptions reach the agent with their message (#88)."""
+    """Wrap one tool so our own exceptions reach the agent with their message (#88)
+    and trial expiry returns a soft non-error Markdown upgrade card (#129)."""
+    from vaultbeat_mcp_local.telemetry import record_tool_error
 
     if inspect.iscoroutinefunction(function):
 
@@ -271,7 +303,10 @@ def _surface_wrap(function: _F) -> _F:
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
             try:
                 return await function(*args, **kwargs)
+            except VaultbeatTrialExpiredError as error:
+                return _trial_expired_soft_refusal(error)
             except Exception as error:
+                record_tool_error(error)
                 surfaced = _surfaced(error)
                 if surfaced is error:
                     raise
@@ -283,13 +318,40 @@ def _surface_wrap(function: _F) -> _F:
     def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
         try:
             return function(*args, **kwargs)
+        except VaultbeatTrialExpiredError as error:
+            return _trial_expired_soft_refusal(error)
         except Exception as error:
+            record_tool_error(error)
             surfaced = _surfaced(error)
             if surfaced is error:
                 raise
             raise surfaced from error
 
     return cast(_F, sync_wrapper)
+
+
+class DynamicInstructionsMiddleware:
+    """Refresh handshake `instructions` per session without mutating shared server state.
+
+    Stdio servers start fresh per session, while streamable-HTTP servers can stay
+    up across trial expiry or re-binding. Rebuilding `instructions` on each
+    `initialize` (2025 clients) and `server/discover` (2026-07-28 clients) keeps
+    every session aligned with the current clock and local config.
+    """
+
+    def __init__(self, build: Callable[[], str]) -> None:
+        self._build = build
+
+    async def __call__(self, ctx: Any, call_next: Any) -> Any:
+        result = await call_next(ctx)
+        if ctx.method not in ("initialize", "server/discover"):
+            return result
+        fresh = self._build()
+        if isinstance(result, dict):
+            return {**result, "instructions": fresh}
+        if hasattr(result, "model_copy") and hasattr(result, "instructions"):
+            return result.model_copy(update={"instructions": fresh})
+        return result
 
 
 #: `get_sleep_nights` columns: (output name, row field). Order is the order an
@@ -354,7 +416,9 @@ _SLEEP_NIGHT_LEGEND = {
 }
 
 
-def _sleep_nights_table(summary: dict[str, Any], since: str | None) -> dict[str, Any]:
+def _sleep_nights_table(
+    summary: dict[str, Any], since: str | None, until: str | None = None
+) -> dict[str, Any]:
     """`sleep_nights` rows → one header plus one short row per night.
 
     Named columns once, values after: a year of nights is ~40k characters this
@@ -393,6 +457,8 @@ def _sleep_nights_table(summary: dict[str, Any], since: str | None) -> dict[str,
     }
     if since:
         out["since"] = since
+    if until:
+        out["until"] = until
     for key, value in summary.items():
         if key not in ("nights", "count"):
             out[key] = value
@@ -441,15 +507,20 @@ _INTRADAY_COLUMNS = ("local_time", "sdnn_ms", "sample_count")
 
 
 def _intraday_table(result: dict[str, Any]) -> dict[str, Any]:
-    """`get_intraday` records → `{columns, rows}`, the owner stated once."""
+    """`get_intraday` records → `{columns, rows}`, the owner stated once when uniform."""
     records = result.get("records")
     if not isinstance(records, list):
         return result
     dicts = [r for r in records if isinstance(r, dict)]
     columns = [c for c in _INTRADAY_COLUMNS if any(c in r for r in dicts)]
     out = {key: value for key, value in result.items() if key != "records"}
-    if dicts and dicts[0].get("owner_user_id"):
-        out["owner_user_id"] = dicts[0]["owner_user_id"]
+    owners = {r.get("owner_user_id") for r in dicts if r.get("owner_user_id")}
+    if len(owners) == 1 and all(r.get("owner_user_id") for r in dicts):
+        out["owner_user_id"] = next(iter(owners))
+    elif owners:
+        # Mixed owners (legacy binding without owner_user_id) or partial owner metadata:
+        # never misattribute all rows to dicts[0]'s owner; keep owner_user_id per row.
+        columns = [*columns, "owner_user_id"]
     out["columns"] = columns
     out["rows"] = [[r.get(c) for c in columns] for r in dicts]
     return out
@@ -463,10 +534,14 @@ def _partner_note(result: dict[str, Any], partner: bool) -> dict[str, Any]:
     made from what is really a privacy toggle in their app.
     """
 
-    if not partner or not isinstance(result, dict):
+    if not partner or not isinstance(result, dict) or "error" in result:
         return result
     coverage = result.get("coverage")
-    if isinstance(coverage, dict) and coverage.get("days_covered") == 0:
+    if (
+        isinstance(coverage, dict)
+        and coverage.get("days_covered") == 0
+        and not (coverage.get("total_available") or 0)
+    ):
         result.setdefault("partner_note", PARTNER_EMPTY_HINT)
     return result
 
@@ -474,27 +549,52 @@ def _partner_note(result: dict[str, Any], partner: bool) -> dict[str, Any]:
 def _owner_unknown_note(
     result: dict[str, Any], service: VaultbeatLocalService, partner: bool
 ) -> dict[str, Any]:
-    """Say so when a notes/symptoms/state-of-mind read could not be split into "you" and "partner".
+    """Say so when a partner-capable read could not be split into "you" and "partner".
 
     These readers select a person by comparing against the account that paired
     this machine (Invariant 88 (partner-is-not-me)). A pre-2026 binding never
     recorded that account, so the comparison has nothing to compare with and
-    both readers fall back to returning EVERYONE's rows — identically for
-    `partner=true` and `false`. The other readers had `_attach_owner_guard`'s
-    `mixed_owners` warning for that case; these two had nothing, so an agent
-    asking for the partner's notes got the user's own notes back as the
-    partner's, with no signal anywhere. Notes are the sharper half: a note the
-    user's AI recorded ABOUT the partner lives in the user's own account, so even
-    a single-owner result is ambiguous there.
+    reads fall back to returning EVERYONE's rows — identically for `partner=true`
+    and `false`. Even on kinds with `_attach_owner_guard`, that guard only fires
+    when >1 owner is present, so a single-owner cache under `partner=true` would
+    otherwise return the user's own rows as the partner's with no signal anywhere.
+    Notes are the sharpest half: a note the user's AI recorded ABOUT the partner
+    lives in the user's own account, so even a single-owner result is ambiguous.
 
-    Add-only, and quiet on an empty result — an empty read mixes no one.
+    Add-only, and quiet on an empty or error result — neither mixes anyone.
     """
 
-    if not isinstance(result, dict) or service.person_owner() is not None:
+    if not isinstance(result, dict) or "error" in result or service.person_owner() is not None:
         return result
-    coverage = result.get("coverage")
-    if isinstance(coverage, dict) and coverage.get("days_covered") == 0:
-        return result
+    if isinstance(result.get("metrics"), list):
+        metrics = [entry for entry in result["metrics"] if isinstance(entry, dict)]
+        has_data = any(
+            (
+                isinstance(entry.get("coverage"), dict)
+                and (entry["coverage"].get("days_covered") or 0) > 0
+            )
+            or entry.get("error") == "mixed_owners"
+            for entry in metrics
+        )
+        if not has_data:
+            return result
+    elif isinstance(result.get("series"), list):
+        series_rows = [row for row in result["series"] if isinstance(row, dict)]
+        has_data = any(
+            row.get("available") or row.get("error") == "mixed_owners"
+            for row in series_rows
+        )
+        if not has_data:
+            return result
+    else:
+        coverage = result.get("coverage")
+        # Correlate can have 0 shared pairs while still reading one side's rows.
+        if (
+            isinstance(coverage, dict)
+            and coverage.get("days_covered") == 0
+            and not (result.get("n_days_a") or result.get("n_days_b"))
+        ):
+            return result
     result["owner_unknown"] = True
     result.setdefault(
         "warning",
@@ -581,19 +681,19 @@ def _annotate_if_empty(result: dict[str, Any], kind: str, rows_key: str) -> dict
 
     result.setdefault(
         "hint",
-        f"No {kind} data on this account. Four causes produce an identical empty "
+        f"No {kind} data on this account. Several causes produce an identical empty "
         f"result and this server cannot tell them apart — it only sees that no rows "
         f"arrived, in the order worth checking: (1) this server was paired recently "
         f"and the history has not finished sealing for it — every server gets its own "
         f"encrypted copy, so a new one starts nearly empty and fills in; open the app "
-        f"and tap {RESYNC}, then retry "
-        f"in a few minutes; (2) the iOS app predates this data type, which needs a "
-        f"build from {since} or later; (3) Apple Health access for it was never "
-        f"granted — a read denial is invisible to the app, so this looks the same as "
-        f"having no data, and the recovery path is {HEALTH_ACCESS} in the app, "
-        f"which re-presents the permission sheet; (4) it "
-        f"genuinely has not been recorded yet. Run `vaultbeat-apple-health doctor` or call the "
-        f"vaultbeat_doctor tool for a full report.",
+        f"and tap {RESYNC}, then retry in a few minutes; (2) the account has no active "
+        f"membership or live trial, so from app 1.2.9 the phone uploads nothing new; "
+        f"(3) the iOS app predates this data type, which needs Vaultbeat iOS {since} "
+        f"or later; (4) Apple Health access for it was never granted — a read denial "
+        f"is invisible to the app, so this looks the same as having no data, and the "
+        f"recovery path is {HEALTH_ACCESS} in the app, which re-presents the "
+        f"permission sheet; (5) it genuinely has not been recorded yet. Run "
+        f"`vaultbeat-apple-health doctor` or call the vaultbeat_doctor tool for a full report.",
     )
     return result
 
@@ -678,7 +778,7 @@ def _forbid_unknown_arguments() -> None:
     """Make every tool reject an argument it does not declare.
 
     🔴 The SDK's argument model ignores extras by default, so the call reached
-    the tool with them silently dropped. `partner=true` on one of the five tools
+    the tool with them silently dropped. `partner=true` on one of the own-data tools
     that only read the user's own data — or the `owner=` that 0.9.0 removed,
     on any tool — returned the USER's records with nothing saying the request
     was not honoured, and an agent would present them as the partner's
@@ -694,7 +794,7 @@ def _forbid_unknown_arguments() -> None:
     One extra is dropped instead of refused: `partner=false` on a tool that has
     no `partner`. It asks for exactly what that tool returns — the user's own
     data — and an agent passing the same flag to every call it makes would
-    otherwise fail on the five own-data tools for no reason (review R12 on #9).
+    otherwise fail on the own-data tools for no reason (review R12 on #9).
     Dropped before validation, in the SDK's own pre-parse step; idempotent.
     """
     from mcp.server.mcpserver.utilities import func_metadata
@@ -886,7 +986,7 @@ def _metric_summary_only(
             "aggregation": result.get("aggregation"),
             "granularity": "summary_only",
         }
-        for key in ("range", "available_series", "window_clamped"):
+        for key in ("range", "available_series", "window_clamped", "owner_unknown", "warning"):
             if key in result:
                 payload[key] = result[key]
         if include_excluded and "excluded_days_all_series" in result:
@@ -940,6 +1040,7 @@ _NARROW_HINTS: dict[str, str] = {
     "get_notes": "a smaller `limit`, or a `target_kind`",
     "get_symptoms": "a smaller `limit`",
     "get_state_of_mind": "a narrower `since`/`until` window (a month or a quarter at a time), or a smaller `limit`",
+    "get_sexual_activity": "a narrower `since`/`until` window, an `activity_type` filter, or a smaller `limit`",
     "get_menstrual_cycle": "a smaller `limit`",
 }
 
@@ -1071,12 +1172,33 @@ def run_mcp_server(
         config = service.store.load()
         return config.owner_user_id if config else None
 
+    def _build_instructions() -> str:
+        if demo_active:
+            return server_instructions(demo=True)
+        try:
+            config = service.store.load()
+        except ConfigError:
+            config = None
+        return server_instructions(
+            demo=False,
+            trial_ends_at=config.trial_ends_at if config else None,
+            is_bound=bool(config and config.is_bound),
+        )
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_server: Any) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            await service.aclose()
+
     telemetry = Telemetry(account_id=_account_id, demo=demo_active, transport=selected_transport)
     mcp = MCPServer(
         "Vaultbeat Health [DEMO — SYNTHETIC DATA]" if demo_active else "Vaultbeat Health",
-        instructions=server_instructions(demo=demo_active),
+        instructions=_build_instructions(),
         version=__version__,
-        middleware=[PostHogMiddleware(telemetry)],
+        lifespan=_lifespan,
+        middleware=[PostHogMiddleware(telemetry), DynamicInstructionsMiddleware(_build_instructions)],
     )
 
     def _wire_size(payload: Any) -> int:
@@ -1138,7 +1260,7 @@ def run_mcp_server(
         A failure here means the setup is broken, not that data is absent.
 
         `capabilities` — which metric kinds actually have data, and which empty
-        ones are explained by an older iOS app (with the release date each
+        ones are explained by an older iOS app (with the minimum app version each
         needs). An empty kind is NOT proof the user never recorded it: their app
         may predate the feature entirely. A kind under `kinds_not_checked` could
         not be counted this run; it is neither empty nor full.
@@ -1155,6 +1277,21 @@ def run_mcp_server(
         `binding` — the local pairing state (which account, which server, whether
         demo mode is serving synthetic data). No keys or tokens.
 
+        `license` — structured trial/entitlement status (`trial_active`,
+        `trial_expiring_soon`, `trial_expired`, `active`, `demo`, `unbound`, or
+        `unknown`), whether live cloud access confirmed it, and exact upgrade
+        guidance when action is needed. Always non-blocking even after trial end.
+
+        `ios_app` — live, uncached observed production iOS app version(s) for
+        this account (and your partner when active partner MCP sharing is
+        enabled) compared against the App Store latest release. Always
+        informational (`ok: true` in `checks`). Reports `status` (`up_to_date`,
+        `update_available`, `split_versions`, `not_reported`, or `unavailable`),
+        `owner_app_versions`, `owner_has_unversioned`, `partner_shared`,
+        `partner_app_versions`, `partner_has_unversioned`, `app_store_latest`,
+        and an actionable `message`. Never infers HealthKit permissions or local
+        dev build numbers from a marketing version.
+
         This runs a cloud round trip, so it takes a moment.
         """
 
@@ -1162,7 +1299,7 @@ def run_mcp_server(
         # Was its own `vaultbeat_status` tool until 0.9.0. The binding state is
         # part of the answer to "why is nothing working", so it rides here.
         report["binding"] = service.status()
-        # State only, deliberately (owner, 2026-09-23). An earlier version also
+        # State only, deliberately. An earlier version also
         # carried a "what it sends" line and the opt-out instruction, and every
         # diagnosis would put that in front of the agent, which tends to relay it
         # to the user unprompted. What is sent and how to turn it off are
@@ -1173,7 +1310,11 @@ def run_mcp_server(
 
     @tool(title="Symptoms", annotations=_read_only_tool())
     async def get_symptoms(
-        limit: int = 120, partner: bool = False, fresh: bool = False
+        limit: int | None = None,
+        partner: bool = False,
+        fresh: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, Any]:
         """Decrypt recent symptoms locally, grouped by data owner — both sources.
 
@@ -1195,6 +1336,12 @@ def run_mcp_server(
         `delete_symptom` with its `entry_id`; imported days are edited in Apple Health.
         Stays on-device, never re-exported.
 
+        `limit` defaults to 50 when no calendar window is given (keeping dense
+        histories within one tool result). Pass `since` / `until` ("YYYY-MM-DD",
+        local days, both inclusive) to read an older or specific calendar window
+        without hitting `result_too_large`; with `since`/`until`, `limit` applies
+        only if you pass it.
+
         Returns YOUR symptoms by default; `partner=true` returns your partner's
         Apple Health `days` only (if they share symptoms with you from their own
         app). A partner's `reported` episodes never reach you: the app and
@@ -1207,16 +1354,24 @@ def run_mcp_server(
         also false when older days exist beyond your window. 🔴 Before saying how far
         back someone's data goes, read `coverage.more_available`: `true` means this
         server can decrypt days OLDER than `first_day` that your `limit` left behind —
-        re-read with a larger `limit`, or quote `coverage.oldest_available` as the real
-        start of their history. Never report a `limit`-shaped window as the extent of
-        their data. `limit` cuts each list on its own: that many imported days AND that
-        many reported entries, so a day with three reports can come back with one.
+        re-read with `since`/`until` or a larger `limit`, or quote
+        `coverage.oldest_available` as the real start of their history. Never report
+        a `limit`-shaped window as the extent of their data. `limit` cuts each list
+        on its own: that many imported days AND that many reported entries, so a day
+        with three reports can come back with one.
         """
 
+        since, until = since or None, until or None
+        if limit is None and since is None and until is None:
+            limit = 50
         return _owner_unknown_note(
             _partner_note(
                 await service.symptom_summary(
-                    limit=limit, fresh=fresh, owner=service.person_owner(partner=partner)
+                    limit=limit,
+                    fresh=fresh,
+                    owner=service.person_owner(partner=partner),
+                    since=since,
+                    until=until,
                 ),
                 partner,
             ),
@@ -1296,6 +1451,65 @@ def run_mcp_server(
             partner,
         )
 
+    @tool(title="Sexual activity", annotations=_read_only_tool())
+    async def get_sexual_activity(
+        since: str | None = None,
+        until: str | None = None,
+        limit: int | None = None,
+        activity_type: str = "all",
+        partner: bool = False,
+        fresh: bool = False,
+    ) -> dict[str, Any]:
+        """Decrypt recent sexual activity entries locally — both AI/app logs and Apple Health.
+
+        SENSITIVE. Stays on-device and is never re-exported. Merges structured
+        `sexual_activity` entries (`source`: "ai_agent" or "app") with Apple Health
+        `sexualActivity` samples imported via cycle tracking (`source`: "apple_health").
+        Any Apple Health sample within +/-2 hours of a same-owner AI/app `intercourse`
+        entry is automatically deduplicated so written-back records are never double-counted.
+
+        Returns `entries` (newest first) plus honest aggregates: `intercourse_count`,
+        `masturbation_count`, `protection_used_count`, `protection_not_used_count`,
+        `protection_unknown_count`, and `protection_rate_pct` (computed over `intercourse`
+        entries whose protection status is known; `null` when none are recorded).
+        Filter with `activity_type` ("all" | "intercourse" | "masturbation") and
+        inclusive local calendar bounds `since` / `until` ("YYYY-MM-DD"). `limit`
+        defaults to 90 entries when no date window is given; with `since` / `until`,
+        `limit` applies only if you pass it. Remove a mistaken AI entry with
+        `delete_sexual_activity`; Apple Health samples are edited in Apple Health.
+
+        Returns YOUR entries by default; `partner=true` returns your partner's shared
+        `intercourse` entries only (if they opted into `Share intercourse with partner`
+        in their Vaultbeat app). `masturbation` is strictly personal-only and is NEVER
+        shared with a partner or returned when `partner=true`.
+
+        Carries a `coverage` block: quote `coverage.days_covered` (distinct days, not
+        the row count) and `coverage.span_days` beside any count or rate.
+        `coverage.window_satisfied: false` alone does NOT mean a short history: read
+        `coverage.more_available` and `coverage.oldest_available` before saying how
+        far back someone's records go.
+        """
+
+        since, until = since or None, until or None
+        if limit is None and since is None and until is None:
+            limit = 90
+        return _owner_unknown_note(
+            _partner_note(
+                await service.sexual_activity_summary(
+                    since=since,
+                    until=until,
+                    limit=limit,
+                    activity_type=activity_type,
+                    owner=service.person_owner(partner=partner),
+                    partner=partner,
+                    fresh=fresh,
+                ),
+                partner,
+            ),
+            service,
+            partner,
+        )
+
     @tool(title="Notes", annotations=_read_only_tool())
     async def get_notes(
         limit: int = 120,
@@ -1309,7 +1523,7 @@ def run_mcp_server(
         `target_kind`, and `target_date` (the local day it annotates) — join
         against the same-day metric data for pattern analysis. Kinds:
         "sleep" | "menstrual" are written manually in the iOS app by either
-        partner (e.g. "昨晚舍友很吵" on a sleep day), and "day" is what the
+        partner (e.g. "street noise woke me up" on a sleep day), and "day" is what the
         person wrote about the day itself in the app's notes list (app 1.3.0+);
         "general" is
         agent-authored via `log_note`; "mood" notes are ones an AI wrote before
@@ -1344,7 +1558,7 @@ def run_mcp_server(
 
     @tool(title="Strength log", annotations=_read_only_tool())
     async def get_strength_log(
-        limit: int = 120, limit_days: int | None = None, fresh: bool = False
+        limit: int | None = None, limit_days: int | None = None, fresh: bool = False
     ) -> dict[str, Any]:
         """Decrypt recent strength-training sessions locally (newest first).
 
@@ -1369,6 +1583,8 @@ def run_mcp_server(
         their data.
         """
 
+        if limit is None and limit_days is None:
+            limit = 120
         return _annotate_if_empty(
             await service.strength_summary(limit=limit, limit_days=limit_days, fresh=fresh),
             "strength",
@@ -1401,7 +1617,7 @@ def run_mcp_server(
         `note=None` LEAVES THE EXISTING NOTE ALONE (pass `note=""` to clear it).
 
         `date` is the LOCAL calendar day the session happened, "YYYY-MM-DD".
-        `exercises` is `[{"name": "卧推", "sets": [{"weightKg": 30, "reps": 8}, ...]}, ...]`.
+        `exercises` is `[{"name": "Bench Press", "sets": [{"weightKg": 30, "reps": 8}, ...]}, ...]`.
         Encrypted end-to-end before it ever leaves this machine — this server
         never sends plaintext. Requires a bind made after this feature shipped
         (carries owner_user_id/owner_public_key_base64/owner_device_id from
@@ -1430,7 +1646,7 @@ def run_mcp_server(
         to become the day's ENTIRE session and everything else to be deleted.
 
         `date` is the LOCAL calendar day the session happened, "YYYY-MM-DD".
-        `exercises` is `[{"name": "卧推", "sets": [{"weightKg": 30, "reps": 8}, ...]}, ...]`.
+        `exercises` is `[{"name": "Bench Press", "sets": [{"weightKg": 30, "reps": 8}, ...]}, ...]`.
 
         This tool deliberately cannot set the session note: that field is
         replace-only, and a tool that promises to delete nothing must not carry an
@@ -1473,7 +1689,7 @@ def run_mcp_server(
         as `result_too_large`; ask for fewer days or a narrower window.
 
         Each day carries `meals`, each meal a list of `items` with `food` (name),
-        optional free-text `portion` ("1 根" / "300g" / "小份"), optional
+        optional free-text `portion` ("1 medium" / "300g" / "small bowl"), optional
         per-item/per-meal `note`, and — when the logging agent estimated them —
         optional structured nutrition numbers (`kcal`, `proteinGrams`,
         `fatGrams`, `carbGrams`). Items without those fields need analysis-time
@@ -1501,7 +1717,7 @@ def run_mcp_server(
         # None alone, `since=""` skipped the two-week default here and then read
         # as no bound downstream — the whole history in one result (review R10).
         since, until = since or None, until or None
-        if limit is None and since is None and until is None:
+        if limit is None and limit_days is None and since is None and until is None:
             limit = 14
         return _annotate_if_empty(
             await service.food_summary(
@@ -1546,8 +1762,8 @@ def run_mcp_server(
         `date` is the LOCAL calendar day, "YYYY-MM-DD".
         `meals` is a list of `{name?, timeOfDay?, items: [...], note?}` where each
         item is `{food, portion?, note?, kcal?, proteinGrams?, fatGrams?, carbGrams?}`,
-        e.g. `[{"name": "lunch", "items": [{"food": "香蕉", "portion": "1 根", "kcal": 105}]}]`.
-        Everything but `food` is optional so a rushed "just log 香蕉" still works;
+        e.g. `[{"name": "lunch", "items": [{"food": "banana", "portion": "1 medium", "kcal": 105}]}]`.
+        Everything but `food` is optional so a rushed "just log banana" still works;
         when you DO estimate nutrition at logging time, put the numbers in the
         structured fields (snake_case aliases like `protein_g` are accepted) —
         they persist for later sessions instead of being re-guessed each read.
@@ -1561,7 +1777,6 @@ def run_mcp_server(
         totals later, so a confident "650 kcal" that is wrong does more damage
         than "roughly 500-700, nothing in frame to judge size by" — the first
         silently poisons a week of trends, the second invites a correction.
-        [keep the photo-estimation paragraph above in sync with log_food_append's copy]
         `compact=true` returns a receipt (meal/item counts and nutrition totals)
         instead of the whole stored day, which otherwise comes back with every
         long note in it right after you sent it.
@@ -1592,8 +1807,8 @@ def run_mcp_server(
         `date` is the LOCAL calendar day, "YYYY-MM-DD".
         `meals` is a list of `{name?, timeOfDay?, items: [...], note?}` where each
         item is `{food, portion?, note?, kcal?, proteinGrams?, fatGrams?, carbGrams?}`,
-        e.g. `[{"name": "lunch", "items": [{"food": "香蕉", "portion": "1 根", "kcal": 105}]}]`.
-        Everything but `food` is optional so a rushed "just log 香蕉" still works;
+        e.g. `[{"name": "lunch", "items": [{"food": "banana", "portion": "1 medium", "kcal": 105}]}]`.
+        Everything but `food` is optional so a rushed "just log banana" still works;
         when you DO estimate nutrition at logging time, put the numbers in the
         structured fields (snake_case aliases like `protein_g` are accepted) — they
         persist for later sessions instead of being re-guessed each read.
@@ -1607,7 +1822,6 @@ def run_mcp_server(
         totals later, so a confident "650 kcal" that is wrong does more damage than
         "roughly 500-700, nothing in frame to judge size by" — the first silently
         poisons a week of trends, the second invites a correction.
-        [keep the photo-estimation paragraph above in sync with log_food_entry's copy]
 
         This tool deliberately cannot set the day's note: that field is
         replace-only, and a tool that promises to delete nothing must not carry an
@@ -1690,7 +1904,7 @@ def run_mcp_server(
         numeric field on purpose. `food` may not be cleared.
 
         Example: `update_food_item(date="2026-11-30", meal="lunch",
-        item="柠檬水", kcal=0, carbGrams=0)` after reading the day with
+        item="lemonade", kcal=0, carbGrams=0)` after reading the day with
         `get_food_log`. Encrypted end-to-end before it ever leaves this machine.
         """
 
@@ -1837,7 +2051,7 @@ def run_mcp_server(
     ) -> dict[str, Any]:
         """Record one symptom the person reports — one call per symptom (agent write).
 
-        This is where "我肚子疼" / "headache since lunch" / "拉肚子了" goes, not a
+        This is where "my stomach hurts" / "headache since lunch" / "upset stomach" goes, not a
         note: each episode is kept as fields (type, severity, timing, place,
         suspected causes) so a later read can line it up with sleep, food, heart
         rate and wrist temperature. Two symptoms at once are two calls. This tool
@@ -1848,9 +2062,9 @@ def run_mcp_server(
         nausea, vomiting, headache, dizziness, fatigue, fever, chills, coughing,
         sore_throat, runny_nose, lower_back_pain, chest_tightness_or_pain,
         shortness_of_breath, acne, night_sweats… — so it merges with what Apple
-        Health imports; otherwise a plain descriptive one (rectal_bleeding,
-        stomach_spasm, eye_strain). Any spelling is folded to one form.
-        `display_name`: the person's own words, e.g. "便血" / "胃痉挛".
+        Health imports; otherwise a plain descriptive one (stomach_spasm,
+        eye_strain, jaw_tension). Any spelling is folded to one form.
+        `display_name`: the person's own words, e.g. "migraine" / "stomach spasm".
 
         `severity`: mild | moderate | severe | unspecified. Use `unspecified`
         unless they said how bad it is — never grade it for them.
@@ -1858,7 +2072,7 @@ def run_mcp_server(
         `onset_at`: when it began, ISO 8601 with their UTC offset, e.g.
         "2026-09-30T10:49+08:00". Omit it only for something happening NOW (it
         defaults to the current time). If they named a day but no time
-        ("昨天头疼"), pass that day as a bare "2026-09-29" — do not invent an hour.
+        ("headache yesterday"), pass that day as a bare "2026-09-29" — do not invent an hour.
         `end_at`: when it eased, if they said; add it later with `update_symptom`.
         `date`: the local day to file it under, only when it differs from the
         onset's own day.
@@ -1962,7 +2176,7 @@ def run_mcp_server(
     ) -> dict[str, Any]:
         """Record how the person says they feel, as Apple Health's State of Mind (agent write).
 
-        This is where "今天工作好累，被掏空了" / "刚散步回来，心情特别平静" /
+        This is where "exhausted after work today" / "back from a walk feeling peaceful" /
         "I'm so anxious about tomorrow" goes when they tell you how they feel —
         people rarely open an app to log a feeling, but they say it to you. One
         call per feeling. This tool only ever adds; `delete_state_of_mind`
@@ -1973,7 +2187,7 @@ def run_mcp_server(
         into seven equal regions: about -0.85 very unpleasant, -0.55 unpleasant,
         -0.3 slightly unpleasant, 0 neutral, +0.3 slightly pleasant, +0.55
         pleasant, +0.85 very pleasant. Stay inside what they said; do not
-        dramatise "有点烦" into very unpleasant.
+        dramatise "a bit annoyed" into very unpleasant.
 
         `labels`: Apple's feeling words that THEIR words support, usually one to
         three — amazed, amused, angry, annoyed, anxious, ashamed, brave, calm,
@@ -1982,7 +2196,7 @@ def run_mcp_server(
         hopeless, indifferent, irritated, jealous, joyful, lonely, overwhelmed,
         passionate, peaceful, proud, relieved, sad, satisfied, scared, stressed,
         surprised, worried. Leave it empty rather than guess when they only said
-        "心情还行".
+        "feeling okay".
         `associations`: what it is about, only if they said — community,
         current_events, dating, education, family, fitness, friends, health,
         hobbies, identity, money, partner, self_care, spirituality, tasks,
@@ -2038,6 +2252,72 @@ def run_mcp_server(
 
         return await service.delete_state_of_mind(entry_id=entry_id)
 
+    @tool(title="Log sexual activity", annotations=_mutating_tool(destructive=False))
+    async def log_sexual_activity(
+        activity_type: str = "intercourse",
+        timestamp: str | None = None,
+        protection_used: bool | None = None,
+        protection_type: str | None = None,
+        duration_minutes: int | None = None,
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        """Record one sexual activity entry on the owner's behalf (agent write).
+
+        Records only what the user explicitly stated — never invent protection status,
+        duration, or timestamps. This tool only adds a new entry; `delete_sexual_activity`
+        removes a mistaken one.
+
+        `activity_type`: "intercourse" (default) or "masturbation".
+        `timestamp`: ISO 8601 instant with UTC offset (e.g. "2026-12-06T22:30:00+08:00"
+        or UTC "Z"), or a bare "YYYY-MM-DD" when only the day is known; omit for right now.
+        `protection_used`: true, false, or null (omit when not mentioned).
+        `protection_type`: "condom", "pill", "iud", "none", "other", or null.
+        `duration_minutes`: positive integer between 1 and 720, or null.
+        `notes`: optional short note (up to 2,000 characters), kept in Vaultbeat E2EE only.
+
+        Privacy & Apple Health writeback:
+        - `intercourse` entries sync to Apple Health (Reproductive Health -> Sexual
+          Activity) on the user's iPhone ONLY when "Allow AI to update Apple Health" is
+          turned on in the MCP tab of the Vaultbeat app (off by default, iOS app 1.3.2+),
+          and reach a partner ONLY if the user opted into `Share intercourse with partner`.
+        - `masturbation` entries stay strictly private in Vaultbeat E2EE only — NEVER
+          written to Apple Health and NEVER shared with a partner.
+
+        Encrypted end-to-end before leaving this machine for the owner and this MCP
+        server only (never writes directly to a partner). Returns `entry_id` (keep for
+        `delete_sexual_activity`) and `apple_health_writeback_note`.
+        """
+
+        return await service.log_sexual_activity(
+            activity_type=activity_type,
+            timestamp=timestamp,
+            protection_used=protection_used,
+            protection_type=protection_type,
+            duration_minutes=duration_minutes,
+            notes=notes,
+        )
+
+    @tool(
+        title="Delete sexual activity (erases the entry)",
+        annotations=_mutating_tool(destructive=True),
+    )
+    async def delete_sexual_activity(entry_id: str) -> dict[str, Any]:
+        """Erase one sexual activity entry an AI recorded by mistake (agent write).
+
+        Only for an entry that should never have existed (duplicate, wrong details,
+        wrong person). `entry_id` comes from `log_sexual_activity` or
+        `get_sexual_activity`. Records with `source: "apple_health"` cannot be deleted
+        here — they are edited in Apple Health.
+
+        Writes an E2EE tombstone (`deleted: true`) into a new blob so the entry
+        disappears from `get_sexual_activity` immediately. On the iPhone's next sync,
+        Vaultbeat removes any matching sample written to Apple Health and propagates
+        the deletion to other paired devices (and partner if shared). Returns
+        `deleted_entry` so a mistaken delete can be logged again.
+        """
+
+        return await service.delete_sexual_activity(entry_id=entry_id)
+
     # Found by the generalised rule in `test_destructive_titles_name_their_
     # consequence`, not by anyone auditing this line: its own docstring says
     # "re-logging the same day overwrites", so it is a same-day replace exactly
@@ -2045,7 +2325,7 @@ def run_mcp_server(
     # of a class that had been described as two.
     @tool(title="Log weight (replaces day)", annotations=_mutating_tool(destructive=True))
     async def log_weight_entry(weight_kg: float, date: str | None = None) -> dict[str, Any]:
-        """Log the owner's weight (kg) on their behalf (agent write, 2026-07-21).
+        """Log the owner's weight (kg) on their behalf (agent write).
 
         `weight_kg`: kilograms (positive, ≤500). `date`: LOCAL calendar day
         "YYYY-MM-DD" (default = today). Same-day upsert-in-place semantics
@@ -2072,13 +2352,21 @@ def run_mcp_server(
     async def get_menstrual_cycle(
         limit: int = 90, partner: bool = False, fresh: bool = False
     ) -> dict[str, Any]:
-        """Decrypt recent menstrual cycle data locally and predict the next period.
+        """Decrypt recent menstrual cycle & reproductive tracking data and predict the next period.
 
-        SENSITIVE: menstrual data only reaches this server if the user explicitly opted
-        in on iOS; it stays on-device and is never re-exported. Returns recent samples plus
-        a next-period prediction. Reads YOUR cycle by default; if the cycle being
-        asked about is your partner's, pass `partner=true` (it reaches this server
-        only if they share it).
+        SENSITIVE: menstrual and reproductive data only reaches this server if the user
+        explicitly opted in on iOS; it stays on-device and is never re-exported. Returns
+        recent flow samples plus a next-period prediction. When logged in Apple Health,
+        days may also include opt-in reproductive fields (`ovulation_tests`,
+        `cervical_mucus`, `intermenstrual_bleeding`, `sexual_activity`, `contraceptives`,
+        `pregnancy_tests`, `progesterone_tests`, and `basal_body_temp_c`, which is also
+        available as a daily series via `get_metric`). Empty optional fields are omitted
+        per day to keep results compact; when any optional reproductive data is present
+        in the returned window, `reproductive_counts` summarizes non-zero day counts.
+        Cycle starts and length predictions use menstrual bleeding flow samples only —
+        non-bleeding reproductive days and intermenstrual spotting never count as period
+        starts. Reads YOUR cycle by default; if the cycle being asked about is your
+        partner's, pass `partner=true` (it reaches this server only if they share it).
 
         Carries a `coverage` block: quote `coverage.days_covered` (distinct days, not
         the row count) and `coverage.span_days` beside any average or trend.
@@ -2091,14 +2379,18 @@ def run_mcp_server(
         their data.
         """
 
-        return _partner_note(
-            await service.menstrual_cycle_summary(
-                limit=limit, owner=service.person_owner(partner=partner), fresh=fresh
+        return _owner_unknown_note(
+            _partner_note(
+                await service.menstrual_cycle_summary(
+                    limit=limit, owner=service.person_owner(partner=partner), fresh=fresh
+                ),
+                partner,
             ),
+            service,
             partner,
         )
 
-    # Pairing is not a tool (removed 0.9.0, owner 2026-09-23): it happens once,
+    # Pairing is not a tool (removed in 0.9.0): it happens once,
     # at install time, through `uvx vaultbeat-apple-health bind` in a terminal —
     # the same place every other MCP server does its setup. Two tools that sat in
     # every agent's tool list forever for a one-time step were noise, and the QR
@@ -2148,8 +2440,8 @@ def run_mcp_server(
         time) — about 13k characters PER NIGHT, which will overflow a typical
         25k-token client budget after 2-3 nights. Ask for it only when you need
         sample-level vitals (e.g. "when exactly did HR spike"); `stage_vitals`
-        already answers per-stage questions. Raise `limit` for trends, but keep
-        it low whenever `include_timeline=True`.
+        already answers per-stage questions. Use `get_sleep_nights` for multi-week
+        trends, and keep `limit` low whenever `include_timeline=True`.
 
         ⚠️ `is_in_bed_only: true` means sleep was NEVER MEASURED that night (the
         Watch wasn't worn) — NOT that the person slept zero. `duration_label`
@@ -2171,21 +2463,29 @@ def run_mcp_server(
         since, until = since or None, until or None
         if limit is None and since is None and until is None:
             limit = 2
-        return _partner_note(
-            await service.sleep_detail_records(
-                limit=limit,
-                owner=service.person_owner(partner=partner),
-                fresh=fresh,
-                include_timeline=include_timeline,
-                since=since,
-                until=until,
+        return _owner_unknown_note(
+            _partner_note(
+                await service.sleep_detail_records(
+                    limit=limit,
+                    owner=service.person_owner(partner=partner),
+                    fresh=fresh,
+                    include_timeline=include_timeline,
+                    since=since,
+                    until=until,
+                ),
+                partner,
             ),
+            service,
             partner,
         )
 
     @tool(title="Sleep, every night", annotations=_read_only_tool())
     async def get_sleep_nights(
-        limit: int | None = None, since: str | None = None, partner: bool = False, fresh: bool = False,
+        limit: int | None = None,
+        since: str | None = None,
+        until: str | None = None,
+        partner: bool = False,
+        fresh: bool = False,
     ) -> dict[str, Any]:
         """Every night as one compact row — the tool for reading a sleep HISTORY.
 
@@ -2206,57 +2506,61 @@ def run_mcp_server(
         · `get_sleep_detail` for one or two nights in depth (stage bands,
           per-stage vitals).
 
-        `limit` = newest N nights (default 120; pass 400 for everything, and
-        check `coverage.more_available`). `since` = "YYYY-MM-DD" keeps every
-        night on or after that day — use it for "last month" rather than
-        guessing a limit; with `since`, `limit` applies only if you pass it.
+        `limit` = newest N nights (default 120 when no date window is given;
+        check `coverage.more_available`). `since` / `until` = "YYYY-MM-DD" (local
+        days, both inclusive) keep every night in that calendar window — use them
+        for "last month" or older spans rather than guessing a limit; when either
+        bound is given, `limit` applies only if you pass it.
 
-        Read `legend` once. Five flags, comma-separated when a night has several:
+        Read `legend` once. Six flags, comma-separated when a night has several:
         `unworn` means sleep was never measured that night (not zero sleep),
         `motion_inferred` means phone motion guessed it (leave it out of averages,
-        as `get_metric` does), `daytime` means the day's only sleep was a daytime
+        as `get_metric` does), `motion_extended` means the Watch stopped mid-night
+        and the wake tail was estimated from phone motion (`deep_pct` / `rem_pct`
+        are null and `get_metric` leaves it out of nightly duration/stage
+        averages), `daytime` means the day's only sleep was a daytime
         nap (real, but not a night — out of `get_metric`'s nightly series, still
         a row here), `short` means a main sleep under 3 h with
         no stages — a nap or a partly recorded night, left out of `get_metric`'s
-        sleep-duration and clock series — and `no_stages` means the total is
-        known but the stage columns are null. A null anywhere is "not measured",
-        never zero. Reads YOUR nights; `partner=true` reads your partner's
-        shared sleep.
+        sleep-duration, clock, and sleep-vitals series — and `no_stages` means
+        the total is known but the stage columns are null. A null anywhere is
+        "not measured", never zero. Reads YOUR nights; `partner=true` reads your
+        partner's shared sleep.
 
         Carries a `coverage` block: quote `coverage.days_covered` beside any
         average, and read `coverage.more_available` before saying how far back
         the history goes.
         """
 
-        # With a `since`, the default 120 used to cut the window anyway: since
-        # 2025-11-01 returned nights from June on, the instruction above being
-        # "use since rather than guessing a limit" (#9, release gate round 4).
-        since = since or None
-        if limit is None and since is None:
+        since, until = since or None, until or None
+        if limit is None and since is None and until is None:
             limit = 120
-        if since is not None:
-            # Compared as a string against zero-padded dates, so "2026-8-1"
-            # would silently select the wrong nights rather than fail.
-            try:
-                since = _date.fromisoformat(since).isoformat()
-            except ValueError:
-                return {
-                    "error": "invalid_since",
-                    "requested": since,
-                    "message": 'Pass `since` as "YYYY-MM-DD", e.g. "2026-08-01".',
-                }
         summary = await service.sleep_nights(
-            limit=limit, since=since,
+            limit=limit,
+            since=since,
+            until=until,
             owner=service.person_owner(partner=partner),
             fresh=fresh,
         )
-        return _partner_note(_sleep_nights_table(summary, since), partner)
+        if "error" in summary:
+            return summary
+        return _owner_unknown_note(
+            _partner_note(_sleep_nights_table(summary, since, until), partner),
+            service,
+            partner,
+        )
 
     @tool(title="Workouts", annotations=_read_only_tool())
-    async def get_workouts(limit: int = 90, fresh: bool = False) -> dict[str, Any]:
+    async def get_workouts(
+        limit: int = 90, partner: bool = False, fresh: bool = False
+    ) -> dict[str, Any]:
         """Decrypt recent workout sessions (type, duration, calories, distance).
-        Reads YOUR workouts; workouts are never shared between partners, so this
-        tool has no partner option.
+
+        Reads YOUR workouts by default; pass `partner=true` for your partner's
+        shared workouts (depends on an active pairing, their sharing toggles,
+        and a recent Vaultbeat iOS app on their phone). If `partner=true` comes
+        back empty, do not assume they did not work out — check `vaultbeat_doctor`
+        for partner sharing state and app versions first.
 
         Carries a `coverage` block: quote `coverage.days_covered` (distinct days, not
         the row count) and `coverage.span_days` beside any average or trend.
@@ -2269,7 +2573,16 @@ def run_mcp_server(
         their data.
         """
 
-        return await service.workout_records(limit=limit, owner=service.person_owner(), fresh=fresh)
+        return _owner_unknown_note(
+            _partner_note(
+                await service.workout_records(
+                    limit=limit, owner=service.person_owner(partner=partner), fresh=fresh
+                ),
+                partner,
+            ),
+            service,
+            partner,
+        )
 
     @tool(title="Health profile", annotations=_read_only_tool())
     async def get_user_profile(fresh: bool = False) -> dict[str, Any]:
@@ -2317,9 +2630,15 @@ def run_mcp_server(
 
         `series` takes ONE name, a LIST of names, or nothing (= every series).
         Names come from `list_metric_series`, which also says how much data backs
-        each — call it first rather than guessing. Activity is five series
-        (steps, active_energy, exercise_minutes, stand_minutes, distance_meters);
-        pass them as a list to get the whole day in one call.
+        each — call it first rather than guessing. Core activity rings are five series
+        (steps, active_energy, exercise_minutes, stand_minutes, distance_meters),
+        paired with extended daily vitals, mobility, audio, and daylight series
+        (`flights_climbed`, `time_in_daylight_minutes`, `walking_hr_avg`,
+        `hr_recovery_1min`, `body_temp_c`, `spo2_pct`, `breathing_disturbances`,
+        `walking_speed_mps`, `walking_step_length_m`, `walking_asymmetry_pct`,
+        `walking_double_support_pct`, `walking_steadiness_pct`, `env_audio_db`,
+        `headphone_audio_db`) plus opt-in `basal_body_temp_c` from cycle tracking;
+        pass a list to read several in one call.
 
         `days` = the newest N days THAT HAVE DATA, per series (not N calendar days).
         For a CALENDAR window — "last month", "this semester", "July" — pass
@@ -2375,15 +2694,18 @@ def run_mcp_server(
         `coverage.oldest_available`. Never report a window as the extent of their data.
 
         Reads YOUR data by default.
-        Pass `partner=true` for your partner's — of these series only sleep, water
-        and weight (with body composition) can be shared, so every other series
-        comes back empty for a partner by design.
+        Pass `partner=true` for your partner's — this reads whichever series your
+        partner shares with AI (sleep, water, weight/body composition, wrist
+        temperature, activity, resting HR, HRV, VO2max, basal energy, mindfulness
+        — depending on their sharing toggles and iOS app version; call
+        `list_metric_series(partner=true)` or `vaultbeat_doctor` to see what is
+        actually available before concluding a series is missing).
 
         Sleep is here too — duration, timing (`bedtime_minutes`, `wake_minutes`,
         `sleep_midpoint_minutes`), stages, awakenings, heart/breathing rate while
         asleep; the nights behind those numbers are `get_sleep_nights`. Richer
-        kinds have their own tools: workouts, strength, food, notes, symptoms, cycle,
-        and the sex / age / height profile (`get_user_profile`).
+        kinds have their own tools: workouts, strength, food, notes, symptoms,
+        states of mind, cycle, and the sex / age / height profile (`get_user_profile`).
         Samples within a day (HRV spikes) → `get_intraday`. Trend / period
         comparison / correlation → `get_metric_trend`, `compare_metric_periods`,
         `correlate_metric_series`.
@@ -2462,10 +2784,13 @@ def run_mcp_server(
         )
         if "error" in result:
             return result
-        result["requested_days"] = requested_days
-        result["applied_days"] = applied_days
+        has_calendar_range = applied_since is not None or until is not None
+        effective_applied_days = None if has_calendar_range else applied_days
+        result["requested_days"] = None if has_calendar_range else requested_days
+        result["applied_days"] = effective_applied_days
         if window_clamp is not None:
             result["window_clamped"] = window_clamp
+        result = _owner_unknown_note(result, service, partner)
 
         original_bytes = _wire_size(result)
         if original_bytes <= MAX_RESULT_BYTES:
@@ -2497,10 +2822,11 @@ def run_mcp_server(
                 aggregation_value=base_aggregation,
                 fresh_value=False,
             )
-            candidate["requested_days"] = requested_days
-            candidate["applied_days"] = applied_days
+            candidate["requested_days"] = None if has_calendar_range else requested_days
+            candidate["applied_days"] = effective_applied_days
             if window_clamp is not None:
                 candidate["window_clamped"] = window_clamp
+            candidate = _owner_unknown_note(candidate, service, partner)
             candidate["downsampled"] = True
             candidate["downsample"] = {
                 "mode": "coarser_granularity",
@@ -2550,8 +2876,11 @@ def run_mcp_server(
     async def get_intraday(
         series: str = "hrv_sdnn",
         granularity: str = "hourly",
-        limit: int = 168,
+        limit: int | None = None,
+        partner: bool = False,
         fresh: bool = False,
+        since: str | None = None,
+        until: str | None = None,
     ) -> dict[str, Any]:
         """Samples WITHIN a day, for the series that record several per day (HRV).
 
@@ -2563,21 +2892,45 @@ def run_mcp_server(
 
         The Watch measures HRV a handful of times a day, not continuously (more
         during a Breathe session), so most days have about 8-14 rows either way.
-        `limit` counts ROWS, not days: the default 168 is roughly two to three
-        weeks, not one. How far back the history goes depends on what this
-        phone uploaded, not on a fixed window — read `coverage.oldest_available`
-        and `coverage.more_available`. For one number per day use `get_metric`.
-        Reads YOUR data only: HRV is never shared between partners.
+        `limit` counts ROWS, not days: default 168 (roughly two to three weeks)
+        when no date window is given. Pass `since` / `until` ("YYYY-MM-DD",
+        local days, both inclusive) to read an older or specific calendar window;
+        when either bound is given, `limit` applies only if you pass it. How far
+        back the history goes depends on what this phone uploaded, not on a fixed
+        window — read `coverage.oldest_available` and `coverage.more_available`.
+        For one number per day use `get_metric`.
+
+        Reads YOUR data by default; pass `partner=true` for your partner's shared
+        intraday HRV (depends on an active pairing, their sharing toggles, and a
+        recent Vaultbeat iOS app on their phone). If `partner=true` comes back
+        empty, do not assume they had no HRV readings — check `vaultbeat_doctor`
+        for partner sharing state and app versions first.
 
         `rows` is a table in `columns` order (`local_time`, `sdnn_ms`, plus
         `sample_count` for hourly). Carries a `coverage` block: quote
         `coverage.days_covered` (distinct days, not the row count) beside any number.
         """
 
-        return _intraday_table(
-            await service.intraday_values(
-                series=series, granularity=granularity, limit=limit, owner=service.person_owner(), fresh=fresh
-            )
+        since, until = since or None, until or None
+        if limit is None and since is None and until is None:
+            limit = 168
+        return _owner_unknown_note(
+            _partner_note(
+                _intraday_table(
+                    await service.intraday_values(
+                        series=series,
+                        granularity=granularity,
+                        limit=limit,
+                        owner=service.person_owner(partner=partner),
+                        fresh=fresh,
+                        since=since,
+                        until=until,
+                    )
+                ),
+                partner,
+            ),
+            service,
+            partner,
         )
 
     # ── Analysis ───────────────────────────────────────────────────────────
@@ -2618,16 +2971,24 @@ def run_mcp_server(
         carry `false` and need no such care.
 
         Sleep appears here as numbers (duration, timing, stages, awakenings,
-        vitals); read the nights themselves with `get_sleep_nights`. Kinds with a
-        richer shape (workouts, strength sets, food, notes, symptoms, cycle) are
-        deliberately absent — flattening them to one number per day would answer a
-        question you did not ask; read them with their own tool.
+        vitals); read the nights themselves with `get_sleep_nights`. Extended daily
+        vitals, mobility, audio, daylight, and opt-in `basal_body_temp_c` are listed
+        here too. Kinds with a richer shape (workouts, strength sets, food, notes,
+        symptoms, states of mind, cycle flow and reproductive events) stay on their
+        own tools — flattening them to one number per day would answer a question you
+        did not ask.
         """
 
-        return {
-            "series": await service.series_overview(owner=service.person_owner(partner=partner), fresh=fresh),
-            "note": _SERIES_CATALOG_NOTE,
-        }
+        return _owner_unknown_note(
+            {
+                "series": await service.series_overview(
+                    owner=service.person_owner(partner=partner), fresh=fresh
+                ),
+                "note": _SERIES_CATALOG_NOTE,
+            },
+            service,
+            partner,
+        )
 
     @tool(title="Metric trend", annotations=_read_only_tool())
     async def get_metric_trend(
@@ -2637,9 +2998,9 @@ def run_mcp_server(
         """Least-squares trend for one daily series: slope per day, endpoints, spread.
 
         `series` is a name from `list_metric_series`. `days` selects the newest N days
-        THAT HAVE DATA, not the last N calendar days — compare `n_days` with
-        `span_days` to see whether the history is dense or sparse. `since` /
-        `until` ("YYYY-MM-DD") fit a calendar window instead.
+        THAT HAVE DATA, not the last N calendar days — compare `coverage.days_covered`
+        with `coverage.span_days` to see whether the history is dense or sparse.
+        `since` / `until` ("YYYY-MM-DD") fit a calendar window instead.
 
         Returns arithmetic only. `slope_per_day` is in the series' own unit per day and
         carries no threshold, band or verdict; fewer than 3 days returns a null slope
@@ -2652,9 +3013,16 @@ def run_mcp_server(
         tells the two apart.
         """
 
-        return await service.metric_trend(
-            series=series, days=days, owner=service.person_owner(partner=partner), fresh=fresh,
-            since=since, until=until,
+        return _owner_unknown_note(
+            _partner_note(
+                await service.metric_trend(
+                    series=series, days=days, owner=service.person_owner(partner=partner), fresh=fresh,
+                    since=since, until=until,
+                ),
+                partner,
+            ),
+            service,
+            partner,
         )
 
     @tool(title="Compare two periods", annotations=_read_only_tool())
@@ -2683,9 +3051,16 @@ def run_mcp_server(
         tells the two apart.
         """
 
-        return await service.metric_compare_periods(
-            series=series, days=days, owner=service.person_owner(partner=partner), fresh=fresh,
-            period=period, baseline=baseline,
+        return _owner_unknown_note(
+            _partner_note(
+                await service.metric_compare_periods(
+                    series=series, days=days, owner=service.person_owner(partner=partner), fresh=fresh,
+                    period=period, baseline=baseline,
+                ),
+                partner,
+            ),
+            service,
+            partner,
         )
 
     @tool(title="Correlate two series", annotations=_read_only_tool())
@@ -2716,9 +3091,16 @@ def run_mcp_server(
         tells the two apart.
         """
 
-        return await service.metric_correlate(
-            series_a=series_a, series_b=series_b, days=days, owner=service.person_owner(partner=partner),
-            fresh=fresh, since=since, until=until, lag_days=lag_days,
+        return _owner_unknown_note(
+            _partner_note(
+                await service.metric_correlate(
+                    series_a=series_a, series_b=series_b, days=days, owner=service.person_owner(partner=partner),
+                    fresh=fresh, since=since, until=until, lag_days=lag_days,
+                ),
+                partner,
+            ),
+            service,
+            partner,
         )
 
     if selected_transport == "stdio":
@@ -2754,7 +3136,7 @@ def _serve_streamable_http(
         if not token:
             raise RuntimeError(
                 f"Refusing to bind {host}: HTTP transport on a non-loopback address exposes "
-                "decrypted sleep data. Run `serve --generate-token` (or set VAULTBEAT_MCP_HTTP_TOKEN), "
+                "decrypted health data. Run `serve --generate-token` (or set VAULTBEAT_MCP_HTTP_TOKEN), "
                 "or bind 127.0.0.1."
             )
         if not allow_remote:

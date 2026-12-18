@@ -117,11 +117,15 @@ def test_food_window_limit_reports_only_the_rows_it_hid(tmp_path: Path) -> None:
     assert only_until["coverage"]["more_available"] is False
     assert only_until["range"] == {"since": None, "until": "2026-07-08"}
 
-    # limit=0 is the extreme: the whole window is reported as cut, never as an
-    # account with no food.
-    nothing = read(limit=0, **window)
-    assert nothing["days"] == []
-    _assert_cut(nothing, window_rows=10, returned_rows=0)
+    # limit=1 is the tightest valid cut; limit=0 and negative limits are refused.
+    one = read(limit=1, **window)
+    assert len(one["days"]) == 1
+    _assert_cut(one, window_rows=10, returned_rows=1)
+
+    zero = read(limit=0, **window)
+    assert zero["error"] == "invalid_limit"
+    neg = read(limit=-1, **window)
+    assert neg["error"] == "invalid_limit"
 
 
 def test_state_of_mind_window_limit_reports_only_the_rows_it_hid(tmp_path: Path) -> None:
@@ -256,7 +260,7 @@ def test_food_version_rows_do_not_trigger_false_cut_within_range(tmp_path: Path)
                 {
                     "entryID": "food-11111111111111111111111111111111",
                     "date": day_iso,
-                    "meals": [{"name": "lunch", "items": [{"food": "米饭"}]}],
+                    "meals": [{"name": "lunch", "items": [{"food": "rice"}]}],
                     "createdAt": "2026-11-30T04:00:00Z",
                     "updatedAt": "2026-11-30T04:00:00Z",
                 }
@@ -270,7 +274,7 @@ def test_food_version_rows_do_not_trigger_false_cut_within_range(tmp_path: Path)
                 {
                     "entryID": "food-11111111111111111111111111111111",
                     "date": day_iso,
-                    "meals": [{"name": "lunch", "items": [{"food": "米饭"}, {"food": "鸡胸"}]}],
+                    "meals": [{"name": "lunch", "items": [{"food": "rice"}, {"food": "chicken breast"}]}],
                     "createdAt": "2026-11-30T04:00:00Z",
                     "updatedAt": "2026-11-30T05:00:00Z",
                 }

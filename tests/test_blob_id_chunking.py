@@ -55,8 +55,8 @@ def test_the_configured_budget_stays_under_what_was_measured_to_fail() -> None:
 
 def test_every_chunk_fits_the_url_budget_with_long_ids() -> None:
     # 33 chars is the longest blob_id shape in production today
-    # (`basal_energy-1788746400-udce9b9cf`).
-    ids = [f"basal_energy-17887{i:05d}-udce9b9cf" for i in range(2000)]
+    # (`basal_energy-1788746400-ua1a1a1a1`).
+    ids = [f"basal_energy-17887{i:05d}-ua1a1a1a1" for i in range(2000)]
     for chunk in chunks(ids):
         # Measured floor, not BUDGET — see the comment on MEASURED_FAILURE_FLOOR.
         assert encoded_len(chunk) < MEASURED_FAILURE_FLOOR, (
@@ -67,7 +67,7 @@ def test_every_chunk_fits_the_url_budget_with_long_ids() -> None:
 
 def test_long_ids_are_cut_by_length_before_they_reach_the_count_cap() -> None:
     """The regression itself: 500 long ids used to go out as ONE request."""
-    ids = [f"basal_energy-17887{i:05d}-udce9b9cf" for i in range(COUNT_CAP)]
+    ids = [f"basal_energy-17887{i:05d}-ua1a1a1a1" for i in range(COUNT_CAP)]
     assert encoded_len(ids) > BUDGET, "fixture no longer reproduces the oversized request"
     produced = chunks(ids)
     assert len(produced) > 1, "the whole point is that this no longer goes out as one request"
@@ -103,7 +103,7 @@ def test_empty_input_produces_no_requests() -> None:
 
 def test_sync_blobs_sends_every_id_across_budgeted_requests() -> None:
     """End to end through the real request path, not just the splitter."""
-    ids = [f"basal_energy-17887{i:05d}-udce9b9cf" for i in range(1200)]
+    ids = [f"basal_energy-17887{i:05d}-ua1a1a1a1" for i in range(1200)]
     seen_urls: list[str] = []
     seen_ids: list[str] = []
 

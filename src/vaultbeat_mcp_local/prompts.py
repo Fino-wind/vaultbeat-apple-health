@@ -3,7 +3,7 @@
 WHY THIS EXISTS
 ---------------
 `prompts/*` is the only protocol channel through which an agent can ASK what a
-server is good for. Without it, the usage of 29 tools exists solely in their
+server is good for. Without it, the usage of these tools exists solely in their
 docstrings and every user's agent invents its own analysis routine — which means
 the quality of the answer is a property of whichever agent happened to connect,
 and we have no purchase at all on the two mistakes that do real damage with
@@ -17,8 +17,8 @@ rather than a paragraph retyped into each entry. That is Invariant 58
 (one-funnel-per-event) applied to prose: the discipline needs one place to be
 edited, or half the library ends up describing an older policy than the other
 half. This file keeps that shape and writes its own two constants, because ours
-have to say different things (see `ABSENCE` — an empty result here has four
-causes, not one).
+have to say different things (see `ABSENCE` — an empty result here has multiple
+distinct causes, not one).
 
 The set is deliberately small. Every entry below answers "whose problem, and
 which specific way does an agent get this wrong without it"; a prompt that
@@ -52,19 +52,37 @@ HOUSE RULES FOR ADDING ONE
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
+
+from vaultbeat_mcp_local.app_paths import MEMBERSHIP
+from vaultbeat_mcp_local.client import _ISO_TIMESTAMP, server_token
 
 __all__ = [
     "ABSENCE",
     "PROMPTS",
+    "PRO_PLANS",
     "SERVER_INSTRUCTIONS",
     "STYLE",
     "PromptArg",
     "VaultbeatPrompt",
+    "format_trial_expired_markdown",
+    "parse_trial_deadline",
     "register_prompts",
     "render_prompt",
     "server_instructions",
+    "trial_expired_structured_payload",
 ]
+
+#: Single source of truth for Pro pricing surfaced in MCP upgrade guidance.
+#: Plus is retired; never hardcode trial day counts here (Invariant 108).
+PRO_PLANS: tuple[dict[str, str], ...] = (
+    {"tier": "Pro", "billing": "monthly", "price": "$9.99/mo"},
+    {"tier": "Pro", "billing": "yearly", "price": "$29.99/yr"},
+    {"tier": "Pro", "billing": "lifetime", "price": "$74.99 lifetime"},
+)
+_PRO_PLANS_LINE = " · ".join(plan["price"] for plan in PRO_PLANS)
+_EXPIRING_SOON_WINDOW = timedelta(hours=24)
 
 
 # ── The two constants the whole library shares ──────────────────────────────
@@ -74,7 +92,7 @@ __all__ = [
 #:
 #: The last clause is the one that is ours rather than industry-standard, and it
 #: is lifted deliberately from the Product Positioning rule at the top of
-#: `CLAUDE.md`: the app may state what was OBSERVED and may not state what was
+#: `AGENTS.md`: the app may state what was OBSERVED and may not state what was
 #: inferred from the clock. That rule was written after a lock screen rendered a
 #: guess ("partner asleep", derived from the hour) in the same typeface as a
 #: fact. An agent holding these tools is one more surface where a guess can be
@@ -101,22 +119,25 @@ STYLE = (
 #: everywhere.
 #:
 #: 🔴 Ours is longer than the competitor's one-liner on purpose: their absence
-#: has a single cause (not exported), ours has four, and they call for opposite
-#: actions. `service.py`'s `_capability_report` documents the cost of getting
-#: this wrong — its note used to omit the cause a brand-new user actually hits
-#: (a freshly bound server starts with an empty history because every server
-#: gets its own encrypted copy) and sent people to check their iOS version and
-#: Health permissions, both dead ends. That is Invariant 57
-#: (absence-has-more-than-one-cause), and an agent guessing between the four is
+#: has a single cause (not exported), ours has multiple distinct causes, and
+#: they call for opposite actions. `service.py`'s `_capability_report` documents
+#: the cost of getting this wrong — its note used to omit the cause a brand-new
+#: user actually hits (a freshly bound server starts with an empty history
+#: because every server gets its own encrypted copy) and sent people to check
+#: their iOS version and Health permissions, both dead ends. That is Invariant
+#: 57 (absence-has-more-than-one-cause), and an agent guessing between causes is
 #: the same failure with a friendlier voice.
 ABSENCE = (
     " Absence rule: an empty result never means the value was zero. It means one "
-    "of four different things — the data was never recorded, Apple Health "
-    "permission was not granted for that type, the iOS app is older than the "
-    "feature, or this server was bound recently and its own encrypted copy of "
-    "the history has not finished syncing yet. Those need opposite fixes, so do "
-    "not pick one. Call `vaultbeat_doctor`, which is the tool that tells them "
-    "apart, and report what it says."
+    "of several different things — the data was never recorded, Apple Health "
+    "permission was not granted for that type, the account has no membership or "
+    "live trial so the phone is not uploading new history (from app 1.2.9 Free "
+    "uploads nothing; on 1.2.8 and earlier Free and the trial upload only the "
+    "last 7 days), a sensitive or partner sharing toggle is off in the app, the "
+    "iOS app predates the feature, or this server was bound recently and its own "
+    "encrypted copy of the history has not finished syncing yet. Those need "
+    "opposite fixes, so do not pick one. Call `vaultbeat_doctor`, which is the "
+    "tool that tells them apart, and report what it says."
 )
 
 #: Prefixed when the server is running on synthetic data. Prompts are answers
@@ -170,7 +191,7 @@ _INSTRUCTIONS_BODY = (
     "tool for any period — and `get_sleep_detail` for one or two nights in depth; "
     "its timing, stages and awakenings are also `get_metric` series. There is no "
     "`get_sleep`. Workouts, strength, food, notes, symptoms, states of mind "
-    "(moods) and cycle have their own tools, and sex, age and height are "
+    "(moods), sexual activity and cycle have their own tools, and sex, age and height are "
     "`get_user_profile`.\n\n"
     "A short result has three different causes and `coverage.more_available` "
     "separates them, so read it before you explain a short history to anyone.\n"
@@ -185,8 +206,10 @@ _INSTRUCTIONS_BODY = (
     "· `more_available: false` and the history is still short — THEN it is a "
     "plan boundary or a fresh pairing. From app 1.2.9 the cloud is the paid "
     "product: an account uploads its whole history while it or its partner has a "
-    "membership or a live trial, and nothing new otherwise (what it already "
-    "uploaded stays readable here). On app 1.2.8 and earlier a free account and a "
+    "membership or a live trial, and nothing new otherwise (encrypted cloud copies "
+    "from an earlier trial or membership follow the retention policy at "
+    "https://vaultbeat.app/privacy, while everything on the iPhone stays "
+    "untouched). On app 1.2.8 and earlier a free account and a "
     "trial upload only the last 7 days. Either way that is all this server can "
     "decrypt, and re-syncing in the iOS app will not change it.\n"
     "· `more_available: null` — the tool did not say. Do not read it as either.\n\n"
@@ -199,8 +222,163 @@ _INSTRUCTIONS_BODY = (
 SERVER_INSTRUCTIONS = _INSTRUCTIONS_BODY + "\n\n" + STYLE.strip() + "\n\n" + ABSENCE.strip()
 
 
-def server_instructions(*, demo: bool) -> str:
-    """The `initialize` orientation text, watermarked when serving synthetic data.
+def parse_trial_deadline(trial_ends_at: str | None) -> datetime | None:
+    """Parse a server-provided ISO-8601 trial timestamp into UTC, or None.
+
+    Validates shape through `server_token` first (Anti-pattern 23) so arbitrary
+    server prose can never enter prompts or upgrade cards, and attaches UTC to
+    timezone-naive timestamps so comparisons never raise `TypeError`.
+    """
+
+    safe = server_token(trial_ends_at, _ISO_TIMESTAMP)
+    if safe is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(safe)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _utc_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
+def _format_utc(moment: datetime) -> tuple[str, str]:
+    utc_moment = moment.astimezone(UTC)
+    return utc_moment.date().isoformat(), utc_moment.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _trial_status_instructions(
+    trial_ends_at: str | None, *, is_bound: bool, now: datetime | None = None
+) -> str:
+    """Dynamic trial/license addendum for `initialize` instructions (GitHub #129).
+
+    Reads only the local pairing-time timestamp (`trial_ends_at`), never
+    hardcoding trial durations (Invariant 108). Returns empty string for
+    unbound installs, active Pro/lifetime/grandfathered bindings (no deadline),
+    or unparseable timestamps.
+    """
+
+    if not is_bound or not trial_ends_at:
+        return ""
+    deadline = parse_trial_deadline(trial_ends_at)
+    if deadline is None:
+        return ""
+
+    moment = _utc_now(now)
+    deadline_date, deadline_iso = _format_utc(deadline)
+
+    if deadline > moment + _EXPIRING_SOON_WINDOW:
+        return (
+            f"\n\nLicense status (pairing snapshot): a Vaultbeat Pro free trial is active "
+            f"and ends on {deadline_date} ({deadline_iso}). Answer health queries normally "
+            "without nagging about subscription. This timestamp was captured at pairing "
+            "time and the cloud enforces live entitlement on every request (if the user "
+            "already upgraded to Pro in the iPhone app, no trial applies)."
+        )
+
+    if deadline >= moment:
+        return (
+            f"\n\nLicense status (pairing snapshot): this account's Vaultbeat Pro free "
+            f"trial is expiring soon - it ends within 24 hours on {deadline_date} "
+            f"({deadline_iso}). When answering health queries, gently and briefly mention "
+            f"that the free trial ends at {deadline_iso} and that choosing a Pro plan "
+            f"({_PRO_PLANS_LINE}) in the Vaultbeat iPhone app ({MEMBERSHIP}) keeps AI "
+            "access active with no re-pairing and no data loss. This timestamp is a "
+            "pairing-time snapshot: if the user already upgraded to Pro in the iPhone app, "
+            "do not repeat the reminder."
+        )
+
+    return (
+        f"\n\nLicense status (pairing snapshot): the Vaultbeat Pro free trial ended on "
+        f"{deadline_date} ({deadline_iso}). This timestamp is a local snapshot from "
+        "pairing time - the cloud enforces live entitlement on every request. If health "
+        "tool calls succeed normally, the user already has active Pro access and you "
+        "should proceed normally without mentioning trial expiry. If a tool call returns "
+        "a trial-ended upgrade card instead of health data, do NOT treat it as a crash, "
+        "bug, or data loss: reassure the user warmly that nothing on their iPhone was "
+        "deleted (all Apple Health and local Vaultbeat records stay on their iPhone; "
+        "end-to-end encrypted cloud copies follow the retention policy at "
+        "https://vaultbeat.app/privacy), and "
+        f"guide them to open Vaultbeat on their iPhone -> {MEMBERSHIP} to pick a Pro "
+        f"plan ({_PRO_PLANS_LINE}) - AI access resumes automatically with no re-pairing. "
+        "`vaultbeat_doctor` remains available to inspect connection and license status."
+    )
+
+
+def format_trial_expired_markdown(trial_ended_at: str | None = None) -> str:
+    """Friendly non-error Markdown upgrade card for `VaultbeatTrialExpiredError` (#129).
+
+    Every sentence is generated client-side from validated timestamps (Anti-pattern
+    23) and never hardcodes trial durations (Invariant 108).
+    """
+
+    deadline = parse_trial_deadline(trial_ended_at)
+    if deadline is not None:
+        ended_date, ended_iso = _format_utc(deadline)
+        lead = f"Your Vaultbeat Pro free trial ended on **{ended_date}** (`{ended_iso}`)."
+    else:
+        lead = "Your Vaultbeat Pro free trial has ended."
+
+    return (
+        "### Vaultbeat Pro Trial Ended\n\n"
+        f"{lead} AI tool reads and writes are paused until Pro is active - "
+        "nothing crashed and nothing is broken.\n\n"
+        "- **Your data on iPhone is safe:** Nothing on your iPhone was deleted. All of "
+        "your Apple Health and local Vaultbeat records remain safely on your iPhone "
+        "(end-to-end encrypted cloud copies follow the retention policy at "
+        "https://vaultbeat.app/privacy), and AI access resumes the moment Pro is active.\n"
+        f"- **How to restore access:** Open **Vaultbeat** on your iPhone -> **{MEMBERSHIP}** "
+        "and pick a **Pro** plan. No re-pairing is needed.\n"
+        f"- **Pro plans:** **{_PRO_PLANS_LINE}**\n"
+        "- **Inspect status anytime:** `vaultbeat_doctor` still works to check your "
+        "connection, pairing, and license status."
+    )
+
+
+def trial_expired_structured_payload(trial_ended_at: str | None = None) -> dict[str, Any]:
+    """Schema-compliant structured payload paired with the Markdown upgrade card (#129)."""
+
+    deadline = parse_trial_deadline(trial_ended_at)
+    ended_iso = _format_utc(deadline)[1] if deadline is not None else None
+    when = f" on {ended_iso[:10]}" if ended_iso else ""
+    return {
+        "status": "trial_expired",
+        "error": "trial_expired",
+        "trial_ended_at": ended_iso,
+        "data_preserved": True,
+        "upgrade_required": True,
+        "upgrade_path": f"Open Vaultbeat on iPhone -> {MEMBERSHIP}",
+        "plans": [dict(plan) for plan in PRO_PLANS],
+        "re_pair_required": False,
+        "doctor_available": True,
+        "message": (
+            f"Your Vaultbeat Pro free trial ended{when}. Nothing on your iPhone was "
+            "deleted - your health data remains on your iPhone, and end-to-end encrypted "
+            "cloud copies follow the retention policy at https://vaultbeat.app/privacy. "
+            f"Open Vaultbeat on iPhone -> {MEMBERSHIP} to pick a "
+            f"Pro plan ({_PRO_PLANS_LINE}); AI access resumes with no re-pairing. "
+            "`vaultbeat_doctor` remains available to inspect connection and license status."
+        ),
+    }
+
+
+def server_instructions(
+    *,
+    demo: bool,
+    trial_ends_at: str | None = None,
+    is_bound: bool = False,
+    now: datetime | None = None,
+) -> str:
+    """The `initialize` orientation text, watermarked in demo mode and enriched
+    with local trial/license state when bound (GitHub #129).
 
     Demo mode reuses `DEMO_PREFIX` for the reason Invariant 61 gives: a boundary
     has to be visible on every surface that can be quoted, and `serverInfo` plus
@@ -208,7 +386,11 @@ def server_instructions(*, demo: bool) -> str:
     already carries the suffix; this carries the sentence explaining it.
     """
 
-    return DEMO_PREFIX + SERVER_INSTRUCTIONS if demo else SERVER_INSTRUCTIONS
+    if demo:
+        return DEMO_PREFIX + SERVER_INSTRUCTIONS
+    return SERVER_INSTRUCTIONS + _trial_status_instructions(
+        trial_ends_at, is_bound=is_bound, now=now
+    )
 
 
 @dataclass(frozen=True)
@@ -302,7 +484,12 @@ PROMPTS: tuple[VaultbeatPrompt, ...] = (
             "yourself. Report duration, timing and the stage breakdown where stages "
             "exist. 🔴 Treat the `flag` column as its own categories: `unworn` nights "
             "recorded time in bed without ever measuring sleep, and folding them in as "
-            "zero-minute nights invents bad nights that did not happen; `daytime` is a "
+            "zero-minute nights invents bad nights that did not happen; `motion_inferred` "
+            "was guessed from phone motion with no wearable (runs long — leave it out of "
+            "averages, as `get_metric` does); `motion_extended` means the Watch stopped "
+            "mid-night and the wake tail was estimated from phone motion (`deep_pct` / "
+            "`rem_pct` are null and `get_metric` leaves it out of nightly duration/stage "
+            "averages); `daytime` is a "
             "nap that was the only sleep that day — not a night, but mention it; `short` is under 3 h "
             "with no stages — a nap or a partly recorded night, not a short night you "
             "can count on; `no_stages` has a total but no breakdown. Say how many nights of the window actually "
@@ -398,9 +585,12 @@ PROMPTS: tuple[VaultbeatPrompt, ...] = (
             "Show me how both of us are doing over the {{days}} days. Every read "
             "returns MY data by default; call each tool twice — once as it is, once "
             "with `partner=true` — and never merge the two, because an average across "
-            "two bodies is a number that was true of neither. Use `get_sleep_nights` "
-            "and `get_metric` for weight_kg, water_liters and sleep_minutes — those "
-            "are what a partner can share. Report the two "
+            "two bodies is a number that was true of neither. Start with "
+            "`list_metric_series(partner=true)` to see which series your partner "
+            "shares, then read `get_sleep_nights` and the shared `get_metric` series "
+            "(such as `sleep_minutes`, `weight_kg`, `water_liters`, and any shared "
+            "activity or vitals — plus `get_workouts` or `get_intraday` when "
+            "relevant). Report the two "
             "columns plainly. 🔴 Sharing is opt-in per data type and is a kindness, not "
             "a monitoring feature: describe what my partner's numbers show and stop "
             "there. No assessment of them, no advice for them, nothing they would be "
@@ -425,7 +615,9 @@ PROMPTS: tuple[VaultbeatPrompt, ...] = (
             "with my body (one call per symptom, so each one can later be matched "
             "against sleep, food and heart rate), `log_state_of_mind` when I say how "
             "I feel (a valence and Apple Health's feeling words — only the ones my "
-            "words support, and its `note` for why), `log_note` for events or how a "
+            "words support, and its `note` for why), `log_sexual_activity` for "
+            "sexual activity (intercourse or masturbation, with only the protection "
+            "or duration details I stated), `log_note` for events or how a "
             "session went. Use the `_append` variants "
             "when adding to something already logged today, so an afternoon meal does "
             "not overwrite the morning one. 🔴 Write only what I actually said. If a "

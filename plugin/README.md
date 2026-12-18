@@ -2,11 +2,11 @@
 
 This plugin lets your own AI agent read the Apple Health data you keep in the [Vaultbeat](https://vaultbeat.app/mcp) iPhone app. The iPhone app encrypts every record on the phone. The cloud only ever holds ciphertext, and the private key that opens it is generated on your computer when you pair and never leaves it, so decryption happens only on your machine.
 
-It adds one local MCP server, `vaultbeat-health` (29 tools: sleep stages, HRV, resting heart rate, cycle, workouts, weight, meals, moods; plus writes for symptoms, food, strength, notes, weight and moods), and a `setup` skill that walks Claude through pairing your computer with the iPhone app.
+It adds one local MCP server, `vaultbeat-health` (35 tools: sleep stages, HRV, resting heart rate, cycle, workouts, weight, meals, moods, sexual activity; plus writes for symptoms, food, strength, notes, weight, moods, and sexual activity), and a `setup` skill that walks Claude through pairing your computer with the iPhone app.
 
 ## Requirements
 
-- The Vaultbeat iOS app, 1.2.3 or newer, signed in ([App Store](https://apps.apple.com/app/id6759241985)). Recording on the phone is free; agent access needs Vaultbeat Pro, and pairing a computer starts a 3-day trial.
+- The Vaultbeat iOS app, 1.2.3 or newer, signed in ([App Store](https://apps.apple.com/app/id6759241985?pt=128558141&ct=dev&mt=8)). Free to download on iPhone, with a free trial for encrypted AI agent sync; continued agent access needs Vaultbeat Pro.
 - [uv](https://docs.astral.sh/uv/) installed on your computer.
 
 ## Install

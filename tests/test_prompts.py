@@ -378,13 +378,15 @@ def test_a_real_server_does_not_watermark_the_handshake(
     assert "SYNTHETIC" not in text
 
 
-def test_the_plan_boundary_promises_no_deletion_the_app_does_not_do() -> None:
-    """P1 (2026-10-03): the instructions told agents a lapsed account's cloud copy
-    is removed after three days. The owner moved deletion past app 1.2.9
-    (GitHub #46, Invariant 94), so 0.9.0 shipping beside 1.2.9 would have told
-    every agent something false about the user's data."""
+def test_the_plan_boundary_aligns_cloud_retention_with_privacy_policy() -> None:
+    """P1-17(a): the handshake instructions must neither hardcode a cloud-purge
+    day count (Invariant 108) nor promise that cloud copies stay indefinitely;
+    everything on the iPhone stays untouched and cloud copies follow /privacy."""
     from vaultbeat_mcp_local.prompts import SERVER_INSTRUCTIONS
 
     text = SERVER_INSTRUCTIONS.lower()
-    assert "removed" not in text and "deleted" not in text and "three days after" not in text
-    assert "stays readable" in text
+    assert "three days after" not in text
+    assert "3-day" not in text and "30-day" not in text
+    assert "stays readable" not in text
+    assert "https://vaultbeat.app/privacy" in text
+    assert "iphone stays untouched" in text

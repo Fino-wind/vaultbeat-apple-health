@@ -480,3 +480,41 @@ def test_doctor_lists_every_empty_kind_when_one_is_app_gated(
     assert "strength - one possible cause" in out
     assert "also no data yet: water" in out
     assert "data types present" not in out
+
+
+def test_bind_timeout_app_store_link_uses_campaign_provider_token(
+    monkeypatch: Any, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GitHub #163: pin `pt=128558141` (ASC Campaign Provider Token) on the
+    `bind` timeout App Store link so Sales Reports Vendor ID `94022652` (which
+    Apple ignores in Campaigns analytics) can never regress into CLI or README."""
+    import re
+    from types import SimpleNamespace
+
+    from vaultbeat_mcp_local.client import PollBindingResult
+
+    class _TimeoutStub:
+        def start_binding(self, *, server_name: str, api_base_url: str) -> Any:
+            return SimpleNamespace(
+                qr_payload_json='{"pollID":"p","publicKeyBase64":"k","serverName":"n"}'
+            )
+
+        async def poll_until_bound(
+            self, *, timeout_sec: float, interval_sec: float
+        ) -> PollBindingResult:
+            return PollBindingResult(status="pending")
+
+    monkeypatch.setattr(cli, "_service", lambda args: _TimeoutStub())
+    exit_code = cli.main(["--config", str(tmp_path / "config.json"), "bind", "--no-qr"])
+    out = capsys.readouterr().out
+
+    assert exit_code == 2
+    assert "https://apps.apple.com/app/id6759241985?pt=128558141&ct=ai_agent_cli&mt=8" in out
+    assert "94022652" not in out
+
+    # Also verify no wrong `pt=` token exists anywhere in cli.py or README.md.
+    cli_path = Path(cli.__file__)
+    readme_path = cli_path.parents[2] / "README.md"
+    for path in (cli_path, readme_path):
+        tokens = set(re.findall(r"[?&]pt=(\d+)", path.read_text(encoding="utf-8")))
+        assert tokens == {"128558141"}, f"{path.name} has unexpected pt token(s): {tokens}"

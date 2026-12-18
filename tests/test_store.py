@@ -195,22 +195,22 @@ def test_ensure_initialized_recovers_the_identity_when_only_the_config_is_missin
     """Losing config.json must NOT mint a new keypair while the old private key
     is still in the Keychain.
 
-    This happened on fino on 2026-08-10: a new key was minted, `save()`
-    overwrote the Keychain entry, and the 8721 envelopes sealed to the previous
-    public key became unreadable by anyone, permanently — while the phone kept
-    adding to them. Invariant 54 (a) covers destroying a TOKEN, which a re-bind
-    recovers; this destroys the KEY, which nothing recovers.
+    If a new key is minted, `save()` overwrites the Keychain entry and every
+    existing envelope sealed to the previous public key becomes unreadable by
+    anyone, permanently — while paired devices keep adding to them. Invariant
+    54 (a) covers destroying a TOKEN, which a re-bind recovers; this destroys
+    the KEY, which nothing recovers.
     """
 
     config_path = tmp_path / "config.json"
     store = ConfigStore(config_path)
-    original = store.ensure_initialized(server_name="fino")
+    original = store.ensure_initialized(server_name="workstation-1")
 
     config_path.unlink()
     assert _keychain_username(config_path) is not None
     assert (_KEYCHAIN_SERVICE, _keychain_username(config_path)) in fake_keychain
 
-    recovered = ConfigStore(config_path).ensure_initialized(server_name="fino")
+    recovered = ConfigStore(config_path).ensure_initialized(server_name="workstation-1")
 
     assert recovered.private_key_base64 == original.private_key_base64
     assert recovered.public_key_base64 == original.public_key_base64, (

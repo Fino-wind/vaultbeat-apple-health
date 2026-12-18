@@ -43,7 +43,11 @@ def _service(tmp_path: Path, cloud: Any) -> VaultbeatLocalService:
     return service
 
 
-def test_a_minted_code_is_reported_normalised(tmp_path: Path) -> None:
+def test_a_minted_code_is_reported_normalised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("VAULTBEAT_TELEMETRY", raising=False)
     cloud = RecordingCloud()
     service = _service(tmp_path, cloud)
 

@@ -319,7 +319,7 @@ def test_get_intraday_hrv_falls_back_to_raw_when_hourly_is_empty(
     result = asyncio.run(get_intraday())
     assert result["count"] == 1
     assert result["granularity"] == "raw"
-    assert "2026-07-22" in result["granularity_note"]
+    assert "1.2.1" in result["granularity_note"]
 
     # Explicit raw is untouched by the fallback path.
     result = asyncio.run(get_intraday(granularity="raw"))
@@ -436,7 +436,7 @@ def test_empty_newer_kind_explains_itself(monkeypatch: Any, tmp_path: Path) -> N
 
     result = asyncio.run(tools["get_strength_log"]())
     assert result["sessions"] == []
-    assert "2026-07-19" in result["hint"]
+    assert "1.2.1" in result["hint"]
     assert "vaultbeat_doctor" in result["hint"]
     # The hint must offer the permission cause and its recovery path, not just
     # "update your app". A HealthKit READ denial is invisible to the app — it
@@ -460,7 +460,7 @@ def test_an_empty_window_is_not_reported_as_an_empty_account(monkeypatch: Any, t
     replies: list[dict[str, Any]] = [
         {"days": [], "coverage": {"days_covered": 0, "total_available": 41,
                                   "oldest_available": "2026-07-20"}, "errors": []},
-        {"error": "invalid_since", "requested": "8月1日", "message": "…"},
+        {"error": "invalid_since", "requested": "Aug 1", "message": "…"},
     ]
 
     async def food(**_: Any) -> dict[str, Any]:
@@ -476,7 +476,7 @@ def test_an_empty_window_is_not_reported_as_an_empty_account(monkeypatch: Any, t
     assert "on this account" not in windowed["hint"]
     assert "outside it" in windowed["hint"] and "2026-07-20" in windowed["hint"]
 
-    refused = asyncio.run(tools["get_food_log"](since="8月1日"))
+    refused = asyncio.run(tools["get_food_log"](since="Aug 1"))
     assert refused["error"] == "invalid_since"
     assert "hint" not in refused
 
@@ -853,9 +853,9 @@ def test_append_tools_are_registered(monkeypatch: Any, tmp_path: Path) -> None:
         (
             "log_strength_append",
             "log_strength_entry",
-            {"date": "2026-08-20", "exercises": [{"name": "卧推", "sets": []}]},
+            {"date": "2026-08-20", "exercises": [{"name": "Bench Press", "sets": []}]},
         ),
-        ("log_note_append", "log_note", {"text": "恶心", "kind": "general"}),
+        ("log_note_append", "log_note", {"text": "nausea", "kind": "general"}),
     ],
 )
 def test_append_tool_is_the_entry_tool_with_merge_true(
@@ -904,7 +904,7 @@ def test_append_tools_cannot_touch_the_replace_only_note(
     returns "x" and the old note is gone.
 
     So a tool published as `destructiveHint=False` must not expose it, or the one
-    field that was actually lost in the 2026-07-27 incident ('腿日 + 腹肌') stays
+    field that was previously lost on whole-day updates ('Leg day + core') stays
     deletable through the tool whose whole promise is that nothing can be. Not
     exposing it makes that a property of the signature rather than of a docstring
     nobody has to obey.
@@ -980,7 +980,7 @@ def test_demo_mode_keeps_the_real_signature(monkeypatch: Any, tmp_path: Path) ->
     run_mcp_server(ConfigStore(tmp_path / "config.json"), transport="stdio")
 
     params = inspect.signature(tools["get_intraday"]).parameters
-    assert sorted(params) == ["fresh", "granularity", "limit", "series"]
+    assert sorted(params) == ["fresh", "granularity", "limit", "partner", "series", "since", "until"]
 
 
 def test_demo_mode_renames_the_server(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1020,7 +1020,7 @@ def test_without_demo_the_tools_carry_no_demo_marks(
     assert "demo_warning" not in result
 
     params = inspect.signature(tools["get_intraday"]).parameters
-    assert sorted(params) == ["fresh", "granularity", "limit", "series"]
+    assert sorted(params) == ["fresh", "granularity", "limit", "partner", "series", "since", "until"]
 
 
 def test_destructive_titles_name_their_consequence(monkeypatch: Any, tmp_path: Path) -> None:
@@ -1060,11 +1060,11 @@ def test_destructive_titles_name_their_consequence(monkeypatch: Any, tmp_path: P
         assert retired not in meta, retired
 
 def test_reads_default_to_me_and_partner_is_opt_in(monkeypatch: Any, tmp_path: Path) -> None:
-    """Owner, 2026-09-23: 「默认读取自己的。自由加上伴侣才读伴侣的」.
+    """Reads default to the paired owner; partner data is strictly opt-in via `partner=True`.
 
     Demo data is a paired account (demo0001 = the account that paired, demo0002 =
-    the partner, who shares sleep). A default read must be ONE person — the
-    user — and `partner=True` must be the other one, never both.
+    the partner, who shares sleep and #149 vitals/activity). A default read must
+    be ONE person — the user — and `partner=True` must be the other one, never both.
     """
     import inspect
 
@@ -1073,7 +1073,6 @@ def test_reads_default_to_me_and_partner_is_opt_in(monkeypatch: Any, tmp_path: P
     run_mcp_server(ConfigStore(tmp_path / "config.json"), transport="stdio")
 
     def whose(result: dict[str, Any]) -> set[str]:
-        # Nights carry no owner field; demo envelope ids end "-o" (owner) / "-p" (partner).
         return {str(n["envelope_id"]).rsplit("-", 1)[-1] for n in result.get("nights") or []}
 
     mine = asyncio.run(tools["get_sleep_detail"](limit=5))
@@ -1086,10 +1085,14 @@ def test_reads_default_to_me_and_partner_is_opt_in(monkeypatch: Any, tmp_path: P
     weight = asyncio.run(tools["get_metric"](series="weight_kg", days=7))
     assert "error" not in weight["metrics"][0]
 
-    # A never-shared kind read for the partner explains itself as "not shared".
+    # A shared #149 kind returns partner rows cleanly under partner=True.
     hr = asyncio.run(tools["get_metric"](series="resting_hr", days=7, partner=True))
-    assert hr["metrics"][0]["points"]["rows"] == []
-    assert "share" in hr["metrics"][0]["hint"]
+    assert len(hr["metrics"][0]["points"]["rows"]) == 7
+
+    # A kind the partner has not shared in demo explains itself via PARTNER_EMPTY_HINT.
+    vo2 = asyncio.run(tools["get_metric"](series="vo2max", days=7, partner=True))
+    assert vo2["metrics"][0]["points"]["rows"] == []
+    assert "share" in vo2["metrics"][0]["hint"]
 
     # Symptoms can be shared, so they follow the same rule: one person per read.
     def symptom_owners(result: dict[str, Any]) -> set[str]:
@@ -1098,8 +1101,11 @@ def test_reads_default_to_me_and_partner_is_opt_in(monkeypatch: Any, tmp_path: P
     assert symptom_owners(asyncio.run(tools["get_symptoms"]())) == {"demo0001"}
     assert symptom_owners(asyncio.run(tools["get_symptoms"](partner=True))) == {"demo0002"}
 
-    # Kinds that are never shared do not offer the option at all.
+    # Workouts and intraday HRV support partner reads (#149); genuinely
+    # own-devices-only kinds do not offer the option at all.
     for name in ("get_workouts", "get_intraday"):
+        assert "partner" in inspect.signature(tools[name]).parameters, name
+    for name in ("get_strength_log", "get_food_log", "get_user_profile"):
         assert "partner" not in inspect.signature(tools[name]).parameters, name
     for name in tools:
         assert "owner" not in inspect.signature(tools[name]).parameters, name
@@ -1138,15 +1144,22 @@ def test_body_composition_water_and_mindfulness_detail_survive_the_tool_merge(
     assert agg["value"] is None and "state" in agg["reason"]
 
 
-def test_partner_empty_hint_names_every_shareable_type() -> None:
-    """It said only sleep/cycle/water/weight could be shared, so an empty partner
-    `get_symptoms` / `get_notes` was explained as "that type is never shared" —
-    both are shareable through the partner's "share with partner's AI" switch."""
+def test_partner_empty_hint_is_structural_and_directs_to_doctor() -> None:
+    """Hardcoding shareable kinds + 'everything else is never shared' rotted
+    twice (0.9.0 missed symptoms/notes; #149 widened partner wrist temp and
+    vitals). The hint must stay structural, name both sharing toggles and iOS
+    app version, avoid blaming toggles, and direct the AI to `vaultbeat_doctor`."""
 
     from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT
 
-    for word in ("sleep", "water", "weight", "cycle", "symptoms", "notes"):
-        assert word in PARTNER_EMPTY_HINT, word
+    lowered = PARTNER_EMPTY_HINT.lower()
+    assert "everything else" not in lowered
+    assert "never shared" not in lowered
+    assert "vaultbeat_doctor" in PARTNER_EMPTY_HINT
+    assert "toggle" in lowered
+    assert "app version" in lowered
+    assert "do not assume" in lowered
+    assert PARTNER_EMPTY_HINT.isascii()
 
 
 def test_notes_and_symptoms_warn_when_the_binding_does_not_know_whose_it_is() -> None:
@@ -1313,9 +1326,8 @@ def test_a_result_too_large_for_a_client_says_how_to_ask_for_less() -> None:
     assert answer["result_bytes"] > MAX_RESULT_BYTES
     assert "`limit`" in answer["message"]
 
-    # Bytes, not characters: CJK text is ~1 token per character at 3 bytes each,
-    # so the same character count weighs three times as much.
-    cjk = {"note": "饭" * (MAX_RESULT_BYTES // 3 + 10)}
+    # Bytes, not characters: 3-byte UTF-8 text weighs three times as much as ASCII.
+    cjk = {"note": "\u996d" * (MAX_RESULT_BYTES // 3 + 10)}
     assert _bounded(cjk, "get_notes")["error"] == "result_too_large"
 
 
@@ -1404,15 +1416,19 @@ def _agent_sees(server: Any, tool: str, arguments: dict[str, Any]) -> tuple[bool
 
 def test_our_own_failures_reach_the_agent_with_their_reason(monkeypatch: Any, tmp_path: Path) -> None:
     """GitHub #88: the SDK drops the message of any exception that is not a
-    ToolError, so the trial-expired sentence — the one moment the person must
-    hear "subscribe", not "error" — reached agents as "Error executing tool X"."""
+    ToolError, so our own locally-worded failures must be wrapped as ToolError
+    to reach agents with their reason. (`VaultbeatTrialExpiredError` is now a
+    non-error soft refusal card — see #129 tests in `test_trial_access.py`.)"""
     from vaultbeat_mcp_local.client import (
-        VaultbeatTrialExpiredError,
+        VaultbeatCloudError,
         VaultbeatUnsupportedMetricError,
     )
     from vaultbeat_mcp_local.service import VaultbeatLocalService
 
-    for raised in (VaultbeatTrialExpiredError("2026-10-01T00:00:00Z"), VaultbeatUnsupportedMetricError("state_of_mind")):
+    for raised in (
+        VaultbeatUnsupportedMetricError("state_of_mind"),
+        VaultbeatCloudError("Cloud request failed: HTTP 500 error=envelope_query_failed"),
+    ):
 
         async def failing(self: Any, *args: Any, _raised: Exception = raised, **kwargs: Any) -> Any:
             raise _raised
@@ -1446,7 +1462,7 @@ def test_a_refused_mood_note_reaches_the_agent_with_the_tool_to_call(monkeypatch
 
     server = _real_server(monkeypatch, tmp_path)
     for tool in ("log_note", "log_note_append"):
-        is_error, text = _agent_sees(server, tool, {"text": "困和精神累", "kind": "mood"})
+        is_error, text = _agent_sees(server, tool, {"text": "sleepy and mentally drained", "kind": "mood"})
         assert is_error
         assert "log_state_of_mind" in text and "Nothing was saved" in text, (tool, text)
 
@@ -1481,3 +1497,412 @@ def test_a_refused_weight_reaches_the_agent_with_what_to_turn_on(monkeypatch: An
     is_error, text = _agent_sees(_real_server(monkeypatch, tmp_path), "log_weight_entry", {"weight_kg": 70.0})
     assert is_error
     assert "Allow AI to update Apple Health" in text and "Nothing was saved" in text
+
+
+# ── Partner sharing for get_workouts, get_intraday, and get_metric (#149) ───
+
+
+def _bound_store(tmp_path: Path, *, owner_user_id: str | None) -> ConfigStore:
+    from vaultbeat_mcp_local.crypto import generate_x25519_keypair
+    from vaultbeat_mcp_local.store import LocalServerConfig
+
+    priv_b64, pub_b64 = generate_x25519_keypair()
+    store = ConfigStore(tmp_path / "config.json")
+    store.save(
+        LocalServerConfig(
+            server_name="test-server",
+            api_base_url="https://api.vaultbeat.app/functions/v1",
+            private_key_base64=priv_b64,
+            public_key_base64=pub_b64,
+            server_id="srv-1",
+            server_token="tok-1",
+            owner_user_id=owner_user_id,
+        )
+    )
+    return store
+
+
+def _workout_rec(
+    env_id: str,
+    *,
+    owner: str | None,
+    activity: str,
+    start: str,
+    duration_s: float,
+) -> Any:
+    from vaultbeat_mcp_local.service import DecryptedRecord
+
+    return DecryptedRecord(
+        envelope_id=env_id,
+        blob_id=f"workout-{env_id}",
+        metric_type="workout",
+        created_at=start,
+        owner_user_id=owner,
+        payload={
+            "workoutID": f"workout-{env_id}",
+            "activityType": activity,
+            "startDate": start,
+            "endDate": start,
+            "durationSeconds": duration_s,
+            "activeKcal": 250.0,
+            "distanceMeters": 3000.0,
+        },
+    )
+
+
+def _hrv_hourly_rec(
+    env_id: str, *, owner: str | None, date_iso: str, avg_sdnn: float, samples: int = 3
+) -> Any:
+    from vaultbeat_mcp_local.service import DecryptedRecord
+
+    return DecryptedRecord(
+        envelope_id=env_id,
+        blob_id=f"hrv-hourly-{env_id}",
+        metric_type="hrv_hourly",
+        created_at=date_iso,
+        owner_user_id=owner,
+        payload={
+            "hourID": f"hrv-hourly-{env_id}",
+            "hourStartDate": date_iso,
+            "avgSdnnMilliseconds": avg_sdnn,
+            "sampleCount": samples,
+        },
+    )
+
+
+def _hrv_raw_rec(env_id: str, *, owner: str | None, date_iso: str, sdnn: float) -> Any:
+    from vaultbeat_mcp_local.service import DecryptedRecord
+
+    return DecryptedRecord(
+        envelope_id=env_id,
+        blob_id=f"hrv-{env_id}",
+        metric_type="hrv",
+        created_at=date_iso,
+        owner_user_id=owner,
+        payload={
+            "dayID": f"hrv-{env_id}",
+            "dayStartDate": date_iso,
+            "sdnnMilliseconds": sdnn,
+        },
+    )
+
+
+def test_get_workouts_partner_isolation_and_empty_hint(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """`get_workouts(partner=True)` returns ONLY partner workouts, excludes self
+    and unattributed rows, and attaches `PARTNER_EMPTY_HINT` when empty."""
+    from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT, VaultbeatLocalService
+
+    me_id = "aaaa1111-0000-0000-0000-000000000001"
+    partner_id = "bbbb2222-0000-0000-0000-000000000002"
+    pool: list[Any] = [
+        _workout_rec("self-1", owner=me_id.upper(), activity="Running", start="2026-12-05T08:00:00Z", duration_s=1800),
+        _workout_rec("partner-1", owner=partner_id, activity="Yoga", start="2026-12-05T09:00:00Z", duration_s=3600),
+        _workout_rec("orphan-1", owner=None, activity="Cycling", start="2026-12-04T09:00:00Z", duration_s=2400),
+    ]
+
+    async def fake_records(
+        self: Any, metric_type: str, *, limit: int | None = None, fresh: bool = False
+    ) -> tuple[list[Any], list[str]]:
+        return (list(pool) if metric_type == "workout" else [], [])
+
+    monkeypatch.setattr(VaultbeatLocalService, "_records_for_metric", fake_records)
+    tools = _capture_tools(monkeypatch)
+    run_mcp_server(_bound_store(tmp_path, owner_user_id=me_id), transport="stdio")
+
+    mine = asyncio.run(tools["get_workouts"]())
+    assert [w["activity_type"] for w in mine["workouts"]] == ["Running"]
+    assert mine["count"] == 1
+    assert mine["total_duration_hours"] == 0.5
+    assert "partner_note" not in mine
+    assert "mixed_owners" not in mine
+
+    theirs = asyncio.run(tools["get_workouts"](partner=True))
+    assert [w["activity_type"] for w in theirs["workouts"]] == ["Yoga"]
+    assert all(w["owner_user_id"] == partner_id for w in theirs["workouts"])
+    assert theirs["count"] == 1
+    assert theirs["total_duration_hours"] == 1.0
+    assert theirs["coverage"]["days_covered"] == 1
+    assert "partner_note" not in theirs
+    assert "mixed_owners" not in theirs
+
+    # When only self has workouts, partner=True returns empty + PARTNER_EMPTY_HINT
+    # and NEVER leaks self workouts.
+    pool[:] = [
+        _workout_rec("self-1", owner=me_id, activity="Running", start="2026-12-05T08:00:00Z", duration_s=1800),
+        _workout_rec("orphan-1", owner=None, activity="Cycling", start="2026-12-04T09:00:00Z", duration_s=2400),
+    ]
+    empty_partner = asyncio.run(tools["get_workouts"](partner=True))
+    assert empty_partner["workouts"] == []
+    assert empty_partner["count"] == 0
+    assert empty_partner["total_duration_hours"] == 0.0
+    assert empty_partner["coverage"]["days_covered"] == 0
+    assert empty_partner["partner_note"] == PARTNER_EMPTY_HINT
+
+    # Own empty read never attaches partner_note.
+    pool.clear()
+    empty_self = asyncio.run(tools["get_workouts"]())
+    assert empty_self["workouts"] == []
+    assert "partner_note" not in empty_self
+
+
+def test_get_intraday_partner_isolation_fallback_and_empty_hint(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """`get_intraday(partner=True)` isolates hourly + raw HRV strictly by owner,
+    falls back to partner raw HRV without leaking self hourly HRV, and attaches
+    `PARTNER_EMPTY_HINT` when partner has neither."""
+    from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT, VaultbeatLocalService
+
+    me_id = "aaaa1111-0000-0000-0000-000000000001"
+    partner_id = "bbbb2222-0000-0000-0000-000000000002"
+    hourly_pool: list[Any] = [
+        _hrv_hourly_rec("self-h", owner=me_id.upper(), date_iso="2026-12-05T02:00:00Z", avg_sdnn=71.0),
+        _hrv_hourly_rec("part-h", owner=partner_id, date_iso="2026-12-05T03:00:00Z", avg_sdnn=44.5),
+        _hrv_hourly_rec("orph-h", owner=None, date_iso="2026-12-05T04:00:00Z", avg_sdnn=99.0),
+    ]
+    raw_pool: list[Any] = [
+        _hrv_raw_rec("self-r", owner=me_id, date_iso="2026-12-05T02:15:00Z", sdnn=72.0),
+        _hrv_raw_rec("part-r", owner=partner_id, date_iso="2026-12-05T03:15:00Z", sdnn=46.0),
+        _hrv_raw_rec("orph-r", owner=None, date_iso="2026-12-05T04:15:00Z", sdnn=98.0),
+    ]
+
+    async def fake_records(
+        self: Any, metric_type: str, *, limit: int | None = None, fresh: bool = False
+    ) -> tuple[list[Any], list[str]]:
+        if metric_type == "hrv_hourly":
+            return list(hourly_pool), []
+        if metric_type == "hrv":
+            return list(raw_pool), []
+        return [], []
+
+    monkeypatch.setattr(VaultbeatLocalService, "_records_for_metric", fake_records)
+    tools = _capture_tools(monkeypatch)
+    run_mcp_server(_bound_store(tmp_path, owner_user_id=me_id), transport="stdio")
+
+    # 1. Both owners present: hourly & raw isolate cleanly.
+    self_hourly = asyncio.run(tools["get_intraday"]())
+    assert self_hourly["owner_user_id"] == me_id.upper()
+    assert self_hourly["average_sdnn_ms"] == 71.0
+    assert self_hourly["count"] == 1
+    assert "partner_note" not in self_hourly
+
+    partner_hourly = asyncio.run(tools["get_intraday"](partner=True))
+    assert partner_hourly["owner_user_id"] == partner_id
+    assert partner_hourly["average_sdnn_ms"] == 44.5
+    assert partner_hourly["count"] == 1
+    assert "partner_note" not in partner_hourly
+    assert "mixed_owners" not in partner_hourly
+
+    partner_raw = asyncio.run(tools["get_intraday"](granularity="raw", partner=True))
+    assert partner_raw["owner_user_id"] == partner_id
+    assert partner_raw["average_sdnn_ms"] == 46.0
+    assert partner_raw["count"] == 1
+
+    # 2. Partner has ONLY raw HRV while self has hourly HRV: partner=True must
+    # NOT return self hourly; it must fall back to partner's raw HRV.
+    hourly_pool[:] = [
+        _hrv_hourly_rec("self-h", owner=me_id, date_iso="2026-12-05T02:00:00Z", avg_sdnn=71.0),
+    ]
+    partner_fallback = asyncio.run(tools["get_intraday"](partner=True))
+    assert partner_fallback["owner_user_id"] == partner_id
+    assert partner_fallback["granularity"] == "raw"
+    assert partner_fallback["average_sdnn_ms"] == 46.0
+    assert "your partner" in partner_fallback["granularity_note"]
+    assert "partner_note" not in partner_fallback
+
+    # 3. Partner has NEITHER hourly NOR raw while self has both: empty + PARTNER_EMPTY_HINT.
+    raw_pool[:] = [
+        _hrv_raw_rec("self-r", owner=me_id, date_iso="2026-12-05T02:15:00Z", sdnn=72.0),
+    ]
+    for gran in ("hourly", "raw"):
+        empty_partner = asyncio.run(tools["get_intraday"](granularity=gran, partner=True))
+        assert empty_partner["rows"] == []
+        assert empty_partner["count"] == 0
+        assert empty_partner["average_sdnn_ms"] is None
+        assert empty_partner["coverage"]["days_covered"] == 0
+        assert empty_partner["partner_note"] == PARTNER_EMPTY_HINT
+        assert "owner_user_id" not in empty_partner
+
+    # 4. Invalid series/granularity error does not attach bogus partner_note.
+    bad = asyncio.run(tools["get_intraday"](series="steps", partner=True))
+    assert bad["error"] == "unknown_intraday_series"
+    assert "partner_note" not in bad and "owner_unknown" not in bad
+
+
+def test_legacy_binding_warns_on_partner_workouts_and_intraday(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """A pre-2026 binding without `owner_user_id` must never silently present
+    self workouts or mixed HRV rows as a single person."""
+    from vaultbeat_mcp_local.service import VaultbeatLocalService
+
+    me_id = "aaaa1111-0000-0000-0000-000000000001"
+    partner_id = "bbbb2222-0000-0000-0000-000000000002"
+    workouts_pool = [
+        _workout_rec("self-1", owner=me_id, activity="Running", start="2026-12-05T08:00:00Z", duration_s=1800),
+    ]
+    hourly_pool = [
+        _hrv_hourly_rec("self-h", owner=me_id, date_iso="2026-12-05T02:00:00Z", avg_sdnn=71.0),
+        _hrv_hourly_rec("part-h", owner=partner_id, date_iso="2026-12-05T03:00:00Z", avg_sdnn=44.5),
+    ]
+
+    async def fake_records(
+        self: Any, metric_type: str, *, limit: int | None = None, fresh: bool = False
+    ) -> tuple[list[Any], list[str]]:
+        if metric_type == "workout":
+            return list(workouts_pool), []
+        if metric_type == "hrv_hourly":
+            return list(hourly_pool), []
+        return [], []
+
+    monkeypatch.setattr(VaultbeatLocalService, "_records_for_metric", fake_records)
+    tools = _capture_tools(monkeypatch)
+    run_mcp_server(_bound_store(tmp_path, owner_user_id=None), transport="stdio")
+
+    # Single-owner cache with partner=True: _attach_owner_guard cannot fire,
+    # so _owner_unknown_note must warn that partner=True was ignored.
+    w_res = asyncio.run(tools["get_workouts"](partner=True))
+    assert w_res["owner_unknown"] is True
+    assert "ignored" in w_res["warning"]
+
+    # Mixed-owner HRV table: must carry mixed_owners + owner_unknown AND must
+    # NOT stamp a single top-level owner_user_id (keeps owner_user_id per row).
+    h_res = asyncio.run(tools["get_intraday"](partner=True))
+    assert h_res["mixed_owners"] is True
+    assert h_res["owner_unknown"] is True
+    assert "owner_user_id" not in h_res
+    assert "owner_user_id" in h_res["columns"]
+    owner_col = h_res["columns"].index("owner_user_id")
+    assert {row[owner_col] for row in h_res["rows"]} == {me_id, partner_id}
+
+    # Error responses on legacy bindings must stay clean (no owner_unknown).
+    err_res = asyncio.run(tools["get_intraday"](granularity="bad", partner=True))
+    assert err_res["error"] == "invalid_granularity"
+    assert "owner_unknown" not in err_res and "warning" not in err_res
+
+
+def test_partner_docstrings_and_prompt_do_not_claim_stale_exclusions(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Regression guard for #149 partner-sharing docstrings and prompts."""
+    from vaultbeat_mcp_local.prompts import PROMPTS
+
+    tools = _capture_tools(monkeypatch)
+    run_mcp_server(ConfigStore(tmp_path / "config.json"), transport="stdio")
+
+    metric_doc = (tools["get_metric"].__doc__ or "").lower()
+    assert "only sleep, water" not in metric_doc
+    assert "every other series comes back empty" not in metric_doc
+    assert "wrist" in metric_doc and "list_metric_series" in metric_doc and "vaultbeat_doctor" in metric_doc
+
+    for name in ("get_workouts", "get_intraday"):
+        doc = (tools[name].__doc__ or "").lower()
+        assert "never shared" not in doc, name
+        assert "partner=true" in doc and "vaultbeat_doctor" in doc, name
+
+    # get_user_profile really IS own-devices-only (HealthProfileSyncExecutor.swift).
+    assert "never shared" in (tools["get_user_profile"].__doc__ or "").lower()
+
+    check_in = next(p for p in PROMPTS if p.name == "partner_check_in")
+    assert "those are what a partner can share" not in check_in.template.lower()
+    assert "list_metric_series(partner=true)" in check_in.template
+
+
+def test_select_owner_and_person_owner_fail_closed_on_blank_id(tmp_path: Path) -> None:
+    """Whitespace or bare `!` must never invert owner filtering into a self leak."""
+    from types import SimpleNamespace
+
+    from vaultbeat_mcp_local.service import VaultbeatLocalService, _select_owner
+
+    rows = [SimpleNamespace(owner_user_id="aaaa1111"), SimpleNamespace(owner_user_id="bbbb2222")]
+    assert _select_owner(rows, "!") == []
+    assert _select_owner(rows, "!   ") == []
+    assert _select_owner(rows, "   ") == []
+
+    svc = VaultbeatLocalService(_bound_store(tmp_path, owner_user_id="   "))
+    assert svc.person_owner() is None
+    assert svc.person_owner(partner=True) is None
+
+
+def test_wrist_readings_for_owner_matches_partner_past_120_other_owner_blobs(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """`menstrual_cycle_summary(owner=!me)` must not drop partner wrist temp
+    readings behind a pre-filter `limit=120` or UUID case mismatch (#149)."""
+    from vaultbeat_mcp_local.service import DecryptedRecord, VaultbeatLocalService
+
+    me_id = "aaaa1111-0000-0000-0000-000000000001"
+    partner_id = "bbbb2222-0000-0000-0000-000000000002"
+    seen_limits: list[int | None] = []
+
+    wrist_records = [
+        DecryptedRecord(
+            envelope_id=f"me-{i}",
+            blob_id=f"wt-me-{i}",
+            metric_type="wrist_temp",
+            created_at=f"2026-12-05T00:{i % 60:02d}:00Z",
+            owner_user_id=me_id,
+            payload={"dayID": f"me-{i}", "dayStartDate": "2026-12-05T06:00:00Z", "temperatureDeltaCelsius": 0.1},
+        )
+        for i in range(130)
+    ] + [
+        DecryptedRecord(
+            envelope_id="partner-wt-1",
+            blob_id="wt-partner-1",
+            metric_type="wrist_temp",
+            created_at="2026-11-01T06:00:00Z",
+            owner_user_id=partner_id.upper(),
+            payload={"dayID": "p-1", "dayStartDate": "2026-11-01T06:00:00Z", "temperatureDeltaCelsius": 36.4},
+        )
+    ]
+
+    async def fake_records(
+        self: Any, metric_type: str, *, limit: int | None = None, fresh: bool = False
+    ) -> tuple[list[Any], list[str]]:
+        if metric_type == "wrist_temp":
+            seen_limits.append(limit)
+            return (wrist_records[:limit] if limit is not None else list(wrist_records)), []
+        return [], []
+
+    monkeypatch.setattr(VaultbeatLocalService, "_records_for_metric", fake_records)
+    svc = VaultbeatLocalService(_bound_store(tmp_path, owner_user_id=me_id))
+    errors: list[str] = []
+    readings = asyncio.run(svc._wrist_readings_for_owner({partner_id}, errors))
+    assert seen_limits == [None]
+    assert readings is not None and len(readings) == 1 and readings[0][1] == 36.4
+    assert errors == []
+
+
+def test_real_mcp_schema_accepts_partner_on_workouts_and_intraday_only(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """Through the real MCP SDK schema validation, `partner=True` is accepted by
+    `get_workouts` and `get_intraday` (returning demo partner fixtures cleanly)
+    and still rejected by `get_user_profile`."""
+    from vaultbeat_mcp_local.demo import DEMO_PARTNER_ID
+    from vaultbeat_mcp_local.service import PARTNER_EMPTY_HINT
+
+    monkeypatch.setenv("VAULTBEAT_DEMO", "1")
+    server = _real_server(monkeypatch, tmp_path)
+
+    for tool_name in ("get_workouts", "get_intraday"):
+        is_error, text = _agent_sees(server, tool_name, {"partner": True})
+        assert not is_error, (tool_name, text)
+        payload = json.loads(text)
+        assert payload["coverage"]["days_covered"] > 0
+        if tool_name == "get_intraday":
+            assert payload["owner_user_id"] == DEMO_PARTNER_ID
+        else:
+            assert all(w["owner_user_id"] == DEMO_PARTNER_ID for w in payload["workouts"])
+
+    # Empty partner series still carry PARTNER_EMPTY_HINT (e.g. vo2max trend).
+    is_error, text = _agent_sees(server, "get_metric_trend", {"series": "vo2max", "partner": True})
+    assert not is_error, text
+    trend_payload = json.loads(text)
+    assert trend_payload["partner_note"] == PARTNER_EMPTY_HINT
+
+    is_error, text = _agent_sees(server, "get_user_profile", {"partner": True})
+    assert is_error
+    assert "Extra inputs are not permitted" in text

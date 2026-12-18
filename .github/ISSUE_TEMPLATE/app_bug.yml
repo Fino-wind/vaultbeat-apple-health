@@ -11,7 +11,7 @@ body:
     id: screen
     attributes:
       label: Which screen
-      placeholder: "e.g. Sleep detail, Settings → Membership"
+      placeholder: "e.g. Sleep detail, Settings → Unlock Vaultbeat Pro, Settings → Delete Account"
     validations:
       required: true
   - type: textarea

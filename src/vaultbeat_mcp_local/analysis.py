@@ -12,8 +12,8 @@ asking the same thing.
 WHAT IT DELIBERATELY DOES NOT DO
 --------------------------------
 It does not interpret. No "strong correlation", no "improving", no "healthy
-range", no verdict, no grade. That is the `Vaultbeat does not render` line from
-`CLAUDE.md` applied one layer down: **honesty is ours, conclusions are the
+range", no verdict, no grade. That is the `Vaultbeat does not render` rule from
+`AGENTS.md` applied one layer down: **honesty is ours, conclusions are the
 user's and their agent's.** A module that shipped the word "strong" beside an
 r of 0.6 would be deciding, on behalf of every user, that 0.6 is strong — for
 their body, for that pair of metrics, over that many days. It is not ours to
@@ -128,6 +128,18 @@ class SeriesSpec:
     makes when it reports "steps are down today" at 9am.
     """
 
+    ratio_scale: bool = True
+    """True when zero is a real physical absence so percentage change is meaningful.
+
+    False for interval or logarithmic scales with an arbitrary zero — clock offsets
+    around midnight (`bedtime_minutes`, `wake_minutes`, `sleep_midpoint_minutes`),
+    Celsius temperatures (`wrist_temp`, `body_temp_c`, `basal_body_temp_c`), and
+    A-weighted decibel sound levels (`env_audio_db`, `headphone_audio_db`). Dividing
+    a change by a baseline on these scales produces arithmetic noise, so
+    `change_pct` / `mean_change_pct` are reported as `None` whenever `ratio_scale`
+    is False.
+    """
+
 
 #: Every quantity that is genuinely one-number-per-day.
 #:
@@ -142,8 +154,8 @@ SERIES: tuple[SeriesSpec, ...] = (
     # `is_in_bed_only: true` — sleep was never MEASURED, not zero (Invariant 39
     # (in-bed-is-not-zero)). The sleep tools have said so since 2026-07-27;
     # this spec did not, so from 0.7.0 every average / trend / correlation over
-    # sleep counted those nights as zero sleep (2026-09-24: 18 of 400 nights,
-    # mean 416 → 435 min once excluded). Same shape as the wrist-temp note:
+    # sleep counted those unworn nights as zero sleep and pulled multi-month
+    # averages down until excluded. Same shape as the wrist-temp note:
     # the read tool knew, the series did not.
     SeriesSpec("sleep_minutes", "sleep_nights", "nights", "asleep_minutes", "minutes",
                "higher means more time asleep that night; nights the Watch was not worn are "
@@ -168,62 +180,66 @@ SERIES: tuple[SeriesSpec, ...] = (
                "time before telling the user. Days whose only main sleep began after 08:00 and "
                "ended the same day (a daytime or evening nap), and main sleeps under 3 h with no "
                "stage breakdown, are excluded and listed",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged"),
+               ratio_scale=False),
     SeriesSpec("wake_minutes", "sleep_nights", "nights", "wake_minutes", "minutes from midnight",
                "when the night's main sleep ended, minutes from that day's midnight (450 = 07:30)",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged"),
+               ratio_scale=False),
     SeriesSpec("sleep_midpoint_minutes", "sleep_nights", "nights", "midpoint_minutes", "minutes from midnight",
                "halfway between bedtime and wake, minutes from midnight — the usual measure of "
                "sleep timing; compare weekdays with weekends for social jet lag",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged"),
+               ratio_scale=False),
     SeriesSpec("deep_sleep_minutes", "sleep_nights", "nights", "deep_minutes", "minutes",
                "Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("rem_sleep_minutes", "sleep_nights", "nights", "rem_minutes", "minutes",
                "Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("core_sleep_minutes", "sleep_nights", "nights", "core_minutes", "minutes",
                "Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("awake_in_sleep_minutes", "sleep_nights", "nights", "awake_minutes", "minutes",
                "time scored awake inside the night's sleep; Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("deep_sleep_percent", "sleep_nights", "nights", "deep_percent", "%",
                "deep as a share of time asleep that night (0-100); average this rather than "
                "dividing two averaged series",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("rem_sleep_percent", "sleep_nights", "nights", "rem_percent", "%",
                "REM as a share of time asleep that night (0-100)",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("awakenings", "sleep_nights", "nights", "awakenings", "count",
                "awake intervals between the first and last asleep sample; waking for the day "
                "is not counted. Watch-staged nights only",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("longest_sleep_bout_minutes", "sleep_nights", "nights", "longest_sleep_bout_minutes",
                "minutes", "the longest run of sleep with no awake interval in it",
-               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "no_stage_detail")),
+               exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "no_stage_detail")),
     SeriesSpec("sleep_24h_minutes", "sleep_nights", "nights", "total_sleep_24h_minutes", "minutes",
                "ALL measured sleep that day — the main sleep plus naps and the other half of a "
                "broken night. `sleep_minutes` is the main sleep alone, over the same days: a day "
                "with no night sleep (only a daytime nap or a short fragment) is excluded from both "
                "and listed",
                # The same days as `sleep_minutes`, so the day's total can never
-               # average BELOW its main sleep: with the short fragments in here and
-               # out of there, a year read 393 against 403 minutes (2026-10-03).
+               # average BELOW its main sleep: including short fragments in 24h
+               # sleep while excluding them from main sleep makes the 24h average
+               # fall below main sleep.
                exclude_when=("is_in_bed_only", "motion_inferred", "motion_extended", "daytime_main_sleep", "short_unstaged")),
     SeriesSpec("sleep_segments", "sleep_nights", "nights", "sleep_segments", "count",
                "separate sleeps that day; 1 = one unbroken main sleep, 2+ = naps or a broken night",
                exclude_when=("is_in_bed_only", "motion_inferred",)),
     SeriesSpec("sleep_hr_mean", "sleep_nights", "nights", "sleep_hr_mean", "bpm",
                "mean heart rate across the asleep stages of the night",
-               exclude_when=("is_in_bed_only", "motion_inferred",)),
+               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
     SeriesSpec("sleep_rr_mean", "sleep_nights", "nights", "sleep_rr_mean", "breaths/min",
                "mean respiratory rate across the asleep stages of the night",
-               exclude_when=("is_in_bed_only", "motion_inferred",)),
+               exclude_when=("is_in_bed_only", "motion_inferred", "daytime_main_sleep", "short_unstaged")),
     # `in_bed_minutes` was a series here until 2026-09-24 and is deliberately
     # gone: it is the total of `inBed` samples, which a Watch night does not
-    # write, so it read 0 on 381 of 400 real nights and averaged to "18 minutes
-    # in bed" for September. It is not one number per night; it is the
+    # write, so it reads 0 on almost every Watch-tracked night and averages
+    # artificially low. It is not one number per night; it is the
     # complement of sleep_minutes. The field stays on the sleep tools' rows,
     # where it is read beside `is_in_bed_only` and means what it says.
     SeriesSpec("resting_hr", "resting_hr_records", "records", "bpm", "bpm"),
@@ -240,7 +256,8 @@ SERIES: tuple[SeriesSpec, ...] = (
     # because the NAME was the lie and the tool-name merge breaks callers anyway.
     SeriesSpec("wrist_temp", "wrist_temp_records", "records", "wrist_temperature_celsius", "°C",
                "absolute skin temperature measured during sleep (~35-37 °C), NOT a deviation "
-               "from baseline; derive a deviation yourself against the person's own recent mean"),
+               "from baseline; derive a deviation yourself against the person's own recent mean",
+               ratio_scale=False),
     SeriesSpec("vo2max", "vo2max_records", "records", "vo2_max_ml_kg_min", "mL/kg/min",
                "the Watch estimates this occasionally, so days with data can be weeks apart"),
     SeriesSpec("weight_kg", "weight_trend_summary", "days", "weight_kg", "kg"),
@@ -266,14 +283,48 @@ SERIES: tuple[SeriesSpec, ...] = (
     SeriesSpec("exercise_minutes", "activity_summary", "days", "exercise_minutes", "minutes", cumulative=True),
     SeriesSpec("stand_minutes", "activity_summary", "days", "stand_minutes", "minutes", cumulative=True),
     SeriesSpec("distance_meters", "activity_summary", "days", "distance_meters", "m", cumulative=True),
+    SeriesSpec("flights_climbed", "activity_summary", "days", "flights_climbed", "flights", cumulative=True),
+    SeriesSpec("time_in_daylight_minutes", "activity_summary", "days", "time_in_daylight_minutes", "minutes",
+               "daily minutes spent in outdoor daylight measured by Apple Watch", cumulative=True),
+    SeriesSpec("walking_hr_avg", "activity_summary", "days", "walking_hr_avg_bpm", "bpm",
+               "daily average heart rate while walking"),
+    SeriesSpec("hr_recovery_1min", "activity_summary", "days", "hr_recovery_1min_bpm", "bpm",
+               "heart-rate drop 1 minute after a workout ends"),
+    SeriesSpec("body_temp_c", "activity_summary", "days", "body_temp_c", "°C",
+               "body temperature in °C; interval scale so percentage change is omitted",
+               ratio_scale=False),
+    SeriesSpec("spo2_pct", "activity_summary", "days", "spo2_pct", "%",
+               "blood oxygen saturation (0-100%)"),
+    SeriesSpec("breathing_disturbances", "activity_summary", "days", "breathing_disturbances_per_hr", "count",
+               "Apple Watch sleeping breathing disturbances value (HealthKit canonical unit: count; iOS 18+)"),
+    SeriesSpec("walking_speed_mps", "activity_summary", "days", "walking_speed_mps", "m/s",
+               "daily average walking speed in meters per second"),
+    SeriesSpec("walking_step_length_m", "activity_summary", "days", "walking_step_length_m", "m",
+               "daily average step length while walking in meters"),
+    SeriesSpec("walking_asymmetry_pct", "activity_summary", "days", "walking_asymmetry_pct", "%",
+               "share of walking steps with asymmetric left/right timing (0-100%)"),
+    SeriesSpec("walking_double_support_pct", "activity_summary", "days", "walking_double_support_pct", "%",
+               "share of a walking stride with both feet on the ground (0-100%)"),
+    SeriesSpec("walking_steadiness_pct", "activity_summary", "days", "walking_steadiness_pct", "%",
+               "Apple Walking Steadiness score (0-100%), computed periodically"),
+    SeriesSpec("env_audio_db", "activity_summary", "days", "env_audio_db", "dBA",
+               "daily average ambient sound level in A-weighted decibels (logarithmic scale; percentage change is omitted)",
+               ratio_scale=False),
+    SeriesSpec("headphone_audio_db", "activity_summary", "days", "headphone_audio_db", "dBA",
+               "daily average headphone audio exposure in A-weighted decibels (logarithmic scale; percentage change is omitted)",
+               ratio_scale=False),
+    SeriesSpec("basal_body_temp_c", "menstrual_cycle_summary", "days", "basal_body_temp_c", "°C",
+               "waking basal body temperature in °C from opt-in cycle tracking; interval scale so percentage change is omitted",
+               ratio_scale=False),
     SeriesSpec("basal_energy", "basal_energy_records", "daily", "basal_kcal", "kcal",
                "days the Watch covered fewer than the threshold of hourly buckets are excluded "
                "and listed, never averaged in",
                exclude_when=("incomplete",), cumulative=True),
     SeriesSpec("total_energy", "total_energy_records", "days", "total_kcal", "kcal",
-               "basal + active per day (TDEE); days with no or short basal coverage and today "
-               "are excluded and listed",
-               exclude_when=("partial", "basal_missing", "basal_incomplete"), cumulative=True),
+               "basal + active per day (TDEE); days with no or short basal coverage, missing "
+               "active energy, and today are excluded and listed",
+               exclude_when=("partial", "basal_missing", "basal_incomplete", "active_missing"),
+               cumulative=True),
     SeriesSpec("mindfulness_minutes", "mindfulness_summary", "days", "total_minutes", "minutes", cumulative=True),
     SeriesSpec("mindfulness_sessions", "mindfulness_summary", "days", "session_count", "sessions", cumulative=True),
 )
@@ -314,21 +365,16 @@ def _day_of(row: Any) -> str | None:
     return None
 
 
-def daily_series(summary: dict[str, Any], spec: SeriesSpec) -> tuple[dict[str, float], int]:
-    """Collapse one read response into `{day: value}` plus the row count consumed.
-
-    Several rows on one day are AVERAGED, and the caller is expected to surface
-    the row count so a reader can tell 30 samples over 4 days from 30 over 30.
-    Averaging (rather than last-wins) is the choice that cannot silently drop a
-    measurement — but it is also why the count has to travel with the result.
-    """
+def daily_series_with_counts(
+    summary: dict[str, Any], spec: SeriesSpec
+) -> tuple[dict[str, float], dict[str, int]]:
+    """Collapse one read response into `({day: value}, {day: row_count})`."""
 
     rows = summary.get(spec.array)
     if not isinstance(rows, list):
-        return {}, 0
+        return {}, {}
 
     buckets: dict[str, list[float]] = {}
-    consumed = 0
     for row in rows:
         day = _day_of(row)
         if day is None or not isinstance(row, dict):
@@ -342,9 +388,24 @@ def daily_series(summary: dict[str, Any], spec: SeriesSpec) -> tuple[dict[str, f
         if math.isnan(value) or math.isinf(value):
             continue
         buckets.setdefault(day, []).append(float(value))
-        consumed += 1
 
-    return {day: sum(vs) / len(vs) for day, vs in buckets.items()}, consumed
+    return (
+        {day: sum(vs) / len(vs) for day, vs in buckets.items()},
+        {day: len(vs) for day, vs in buckets.items()},
+    )
+
+
+def daily_series(summary: dict[str, Any], spec: SeriesSpec) -> tuple[dict[str, float], int]:
+    """Collapse one read response into `{day: value}` plus the row count consumed.
+
+    Several rows on one day are AVERAGED, and the caller is expected to surface
+    the row count so a reader can tell 30 samples over 4 days from 30 over 30.
+    Averaging (rather than last-wins) is the choice that cannot silently drop a
+    measurement — but it is also why the count has to travel with the result.
+    """
+
+    points, counts = daily_series_with_counts(summary, spec)
+    return points, sum(counts.values())
 
 
 #: What an excluded night carries besides its day and reason. `other_sleep_minutes`
@@ -375,9 +436,9 @@ def excluded_days(summary: dict[str, Any], spec: SeriesSpec) -> list[dict[str, A
             entry: dict[str, Any] = {"day": day, "reason": reason}
             # A night left out is still a sleep somebody had: name it, so an
             # agent can say "plus a 15:09-18:36 nap" without a second read
-            # (owner, 2026-10-03: naps stay out of nightly sleep, but people and
-            # the AI must still see them). Facts of the ROW, so they are the
-            # same on every sleep series and survive being hoisted.
+            # (naps stay out of nightly sleep, but people and the AI must still
+            # see them). Facts of the ROW, so they are the same on every sleep
+            # series and survive being hoisted.
             if spec.array == "nights":
                 for key in _NIGHT_EXCLUSION_FACTS:
                     if row.get(key):
@@ -456,21 +517,23 @@ def trend(points: dict[str, float], spec: SeriesSpec) -> dict[str, Any]:
     fit = _linear_fit(xs, values)
     result["slope_per_day"] = fit[0] if fit else None
     # 🔴 `change` is the FITTED line's rise across the window, not last day minus
-    # first day. It used to be the latter, and one short night on the first day
-    # of a window reported "+54 min, +18.7%" beside a slope of -2.8 min/day
-    # (2026-09-24, real data) — a sentence with the direction reversed. Two
-    # single days are the noisiest numbers in the series; the fit is what the
-    # whole window says. The raw difference survives, named for what it is.
+    # first day. An anomalous first or last day can flip the raw endpoint sign
+    # relative to the fitted slope. Two single days are the noisiest numbers in
+    # the series; the fit is what the whole window says. The raw difference
+    # survives, named for what it is.
     if fit:
         start = fit[1] + fit[0] * xs[0]
         end = fit[1] + fit[0] * xs[-1]
         result["change"] = end - start
         # A percentage of a baseline near zero is arithmetic, not information
         # (a fitted start of 0.17 gives "+5400%"). Below 5% of the window's
-        # own mean the baseline is too close to zero to divide by.
+        # own mean the baseline is too close to zero to divide by. Interval
+        # scales (clock offsets, °C) have an arbitrary origin so % is always None.
         mean = result["mean"] or 0.0
         result["change_pct"] = (
-            (end - start) / abs(start) * 100.0 if abs(start) >= 0.05 * abs(mean) and start else None
+            (end - start) / abs(start) * 100.0
+            if spec.ratio_scale and abs(start) >= 0.05 * abs(mean) and start
+            else None
         )
     else:
         result["change"] = None
@@ -522,7 +585,9 @@ def compare_periods(
 
     result["mean_change"] = a["mean"] - b["mean"]
     result["mean_change_pct"] = (
-        (a["mean"] - b["mean"]) / abs(b["mean"]) * 100.0 if b["mean"] else None
+        (a["mean"] - b["mean"]) / abs(b["mean"]) * 100.0
+        if spec.ratio_scale and b["mean"]
+        else None
     )
     result["median_change"] = a["median"] - b["median"]
     return result

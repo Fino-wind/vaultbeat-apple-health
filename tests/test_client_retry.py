@@ -213,13 +213,13 @@ def test_poll_binding_keeps_only_well_shaped_fields() -> None:
     look like what it claims to be is dropped, never stored verbatim."""
     real = {
         "status": "bound",
-        "serverID": "8f14e45f-ceea-467a-9d1b-0d2c5b7a1e11",
+        "serverID": "11111111-2222-4333-8444-555555555551",
         "serverToken": "tok_abc",
-        "ownerUserID": "0aadf1cd-1111-4222-8333-444455556666",
+        "ownerUserID": "22222222-3333-4444-8555-666666666662",
         "ownerPublicKeyBase64": "q83vEjRWeJq83vEjRWeJq83vEjRWeJq83vEjRWeJq80=",
-        "ownerDeviceID": "device-1b2c3d4e-0000-4111-8222-333344445555",
+        "ownerDeviceID": "device-33333333-4444-4555-8666-777777777773",
         "trialEndsAt": "2026-10-06T02:05:38.123Z",
-        "request_id": "85c71779-1e3c-4d7b-8c03-b8a1cab8347b",
+        "request_id": "44444444-5555-4666-8777-888888888884",
     }
     hostile = {
         "status": "bound",

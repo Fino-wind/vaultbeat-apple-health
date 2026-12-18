@@ -21,3 +21,7 @@ RESYNC = "the MCP tab -> 'Re-sync all health data to AI'"
 # The one row that did not move to the MCP tab: it repairs HealthKit
 # permissions, which every user needs with or without an AI.
 HEALTH_ACCESS = "Settings -> 'Health data access'"
+# Pro plans & subscription management stay in Settings (never moved to the MCP tab).
+# For Free/trial accounts the top row is titled "Unlock Vaultbeat Pro"
+# (for paid accounts: "Vaultbeat Pro" / "Manage Subscription").
+MEMBERSHIP = "Settings -> Unlock Vaultbeat Pro"
