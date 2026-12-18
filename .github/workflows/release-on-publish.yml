@@ -16,6 +16,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 concurrency:
   group: release-on-publish
@@ -38,3 +39,33 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 .github/scripts/release_on_publish.py
+      - name: Publish to Official MCP Registry via GitHub OIDC
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+        run: |
+          set -euo pipefail
+          PKG_NAME=$(python3 -c 'import re; print(re.search(r"^name\s*=\s*\"([^\"]+)\"", open("pyproject.toml").read(), re.M).group(1))')
+          VERSION=$(python3 -c 'import re; print(re.search(r"^version\s*=\s*\"([^\"]+)\"", open("pyproject.toml").read(), re.M).group(1))')
+          SERVER_VERS=$(python3 -c 'import json; d=json.load(open("server.json")); vs={str(d.get("version"))}|{str(p.get("version")) for p in d.get("packages",[])}; print(",".join(sorted(vs)))')
+          if [ "$SERVER_VERS" != "$VERSION" ]; then
+            echo "SKIP: server.json ($SERVER_VERS) != pyproject.toml ($VERSION)"
+            exit 0
+          fi
+          if ! curl -fsS "https://pypi.org/pypi/${PKG_NAME}/${VERSION}/json" >/dev/null 2>&1; then
+            echo "SKIP: ${PKG_NAME} ${VERSION} is not on PyPI yet"
+            exit 0
+          fi
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" -o /tmp/mcp-publisher.tar.gz
+          tar -xzf /tmp/mcp-publisher.tar.gz -C /tmp
+          chmod +x /tmp/mcp-publisher
+          /tmp/mcp-publisher validate
+          /tmp/mcp-publisher login github-oidc
+          ALREADY=$(curl -fsS "https://registry.modelcontextprotocol.io/v0.1/servers?search=${PKG_NAME}&_=$(date +%s)" \
+            | python3 -c 'import json,sys; v=sys.argv[1]; d=json.load(sys.stdin); print("yes" if any(s.get("server",s).get("version")==v for s in d.get("servers",[])) else "no")' "$VERSION")
+          if [ "$ALREADY" = "yes" ]; then
+            echo "OK: Official MCP Registry already serves ${PKG_NAME} ${VERSION} (OIDC login & validate verified)"
+            exit 0
+          fi
+          /tmp/mcp-publisher publish
+          echo "DONE: published ${PKG_NAME} ${VERSION} to Official MCP Registry via GitHub OIDC"
