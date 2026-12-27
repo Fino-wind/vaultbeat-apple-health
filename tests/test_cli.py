@@ -275,7 +275,7 @@ def test_no_subcommand_can_print_health_data() -> None:
     parser = cli.build_parser()
     action = next(a for a in parser._subparsers._group_actions if hasattr(a, "choices"))
 
-    assert set(action.choices) == {"init", "bind", "poll", "status", "doctor", "serve"}
+    assert set(action.choices) == {"init", "bind", "poll", "status", "doctor", "serve", "setup"}
 
 
 def test_the_cli_has_no_health_data_funnel() -> None:
@@ -505,7 +505,7 @@ def test_bind_timeout_app_store_link_uses_campaign_provider_token(
             return PollBindingResult(status="pending")
 
     monkeypatch.setattr(cli, "_service", lambda args: _TimeoutStub())
-    exit_code = cli.main(["--config", str(tmp_path / "config.json"), "bind", "--no-qr"])
+    exit_code = cli.main(["--config", str(tmp_path / "config.json"), "bind", "--timeout", "300", "--no-qr"])
     out = capsys.readouterr().out
 
     assert exit_code == 2

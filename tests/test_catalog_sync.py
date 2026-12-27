@@ -402,6 +402,10 @@ def test_doctor_pypi_probe_names_the_distribution_in_pyproject() -> None:
 
 def _doctor_ready(tmp_path: Path) -> tuple[Any, CatalogCloudClient, str]:
     service, cloud, public_key = _catalog_service(tmp_path)
+    # Mark this server as having completed at least one sync so doctor exercises
+    # its post-first-read decrypt sampling path (pre-first-read doctor stays
+    # metadata-only to avoid triggering the first-read free trial clock).
+    service.store.update(last_sync_at="2026-10-01T00:00:00Z")
     service._probe_cloud = lambda url: (True, "cloud answered HTTP 401")
     return service, cloud, public_key
 

@@ -26,11 +26,17 @@ from vaultbeat_mcp_local.service import (
     _local_calendar_day,
     _local_midnight_iso,
     _parse_iso8601,
+    _round_ties_toward_prior,
+    _wrist_temp_wake_day,
     detect_ovulation_from_wrist_temp,
+    detect_ovulation_shift_from_wrist_temp,
+    estimate_personal_luteal_phase,
+    estimate_personal_luteal_phase_days,
     parse_body_day,
     parse_menstrual_day,
     parse_profile_record,
     parse_water_day,
+    parse_wrist_temp_record,
     summarize_menstrual_cycle,
     summarize_water_intake,
     summarize_weight_trend,
@@ -765,6 +771,400 @@ def test_detect_ovulation_excludes_previous_cycle() -> None:
         + [(f"2026-06-{d:02d}", 0.0) for d in range(2, 9)]
     )
     assert detect_ovulation_from_wrist_temp(readings, datetime(2026, 6, 1)) is None
+
+
+# --- Hardened ovulation detection, wake-day attribution, and personal luteal phase tests ---
+
+
+def test_detect_ovulation_pre_midnight_bedtimes_attribute_to_wake_day() -> None:
+    raw_evening = [
+        (datetime(2025, 1, 6, 22, 0), 36.00),
+        (datetime(2025, 1, 7, 22, 30), 35.95),
+        (datetime(2025, 1, 8, 22, 30), 35.95),
+        (datetime(2025, 1, 9, 22, 30), 36.00),
+        (datetime(2025, 1, 10, 23, 0), 35.80),
+        (datetime(2025, 1, 11, 23, 0), 35.80),
+        (datetime(2025, 1, 12, 23, 15), 36.25),  # single warm follicular outlier (followed by 2 cool nights)
+        (datetime(2025, 1, 13, 22, 30), 35.75),
+        (datetime(2025, 1, 14, 22, 30), 35.90),
+        (datetime(2025, 1, 15, 22, 30), 36.25),  # wake Jan 16
+        (datetime(2025, 1, 16, 22, 30), 36.50),  # wake Jan 17
+        (datetime(2025, 1, 17, 23, 30), 36.45),  # wake Jan 18
+    ]
+    assert detect_ovulation_from_wrist_temp(raw_evening, datetime(2025, 1, 1)) == date(2025, 1, 15)
+
+
+def test_wrist_temp_wake_day_explicit_end_date_and_evening_rollover() -> None:
+    start_evening = datetime(2025, 2, 10, 20, 0)
+    assert _wrist_temp_wake_day(start_evening, start_evening) == date(2025, 2, 10)
+    assert _wrist_temp_wake_day(start_evening, None) == date(2025, 2, 11)
+    assert _wrist_temp_wake_day(datetime(2025, 2, 10, 16, 30), None) == date(2025, 2, 10)
+    # Invalid end < start falls back to start-date rollover rule.
+    assert _wrist_temp_wake_day(start_evening, datetime(2025, 2, 10, 12, 0)) == date(2025, 2, 11)
+
+    # Switching post-midnight (01:30) to pre-midnight (23:00) on the same calendar date
+    # maps to two distinct wake days (Feb 5 and Feb 6) instead of colliding.
+    post_mid = datetime(2025, 2, 5, 1, 30)
+    pre_mid = datetime(2025, 2, 5, 23, 0)
+    assert _wrist_temp_wake_day(post_mid, None) == date(2025, 2, 5)
+    assert _wrist_temp_wake_day(pre_mid, None) == date(2025, 2, 6)
+
+    parsed = parse_wrist_temp_record(
+        {
+            "dayID": "wrist_temp-1739197800",
+            "dayStartDate": "2025-02-10T14:30:00Z",
+            "dayEndDate": "2025-02-10T22:30:00Z",
+            "temperatureDeltaCelsius": 36.25,
+        }
+    )
+    assert parsed.end_date == "2025-02-10T22:30:00Z"
+    as_dict = parsed.to_dict()
+    assert as_dict["end_date"] == "2025-02-10T22:30:00Z"
+    assert as_dict["local_date"] == _local_calendar_day(_parse_iso8601("2025-02-10T22:30:00Z")).isoformat()
+
+
+def test_detect_ovulation_rejects_internal_baseline_gaps_and_wide_span() -> None:
+    five_day_hole = _wrist_readings(
+        [
+            ("2025-03-09", 35.70),
+            ("2025-03-11", 36.00),
+            ("2025-03-12", 35.40),
+            ("2025-03-13", 35.50),
+            ("2025-03-15", 35.70),
+            ("2025-03-20", 36.25),
+            ("2025-03-21", 36.60),
+            ("2025-03-22", 36.50),
+            ("2025-03-23", 36.30),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(five_day_hole, datetime(2025, 3, 1)) is None
+
+    # A 3-day internal gap inside an <=11d baseline (normal weekend Watch gap) is tolerated,
+    # while a 4-day internal gap or >11d span is rejected.
+    three_day_gap = _wrist_readings(
+        [
+            ("2025-03-07", 35.90),
+            ("2025-03-08", 35.90),
+            ("2025-03-09", 35.90),
+            ("2025-03-12", 35.95),
+            ("2025-03-13", 35.90),
+            ("2025-03-14", 35.90),
+            ("2025-03-15", 36.30),
+            ("2025-03-16", 36.35),
+            ("2025-03-17", 36.30),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(three_day_gap, datetime(2025, 3, 1)) == date(2025, 3, 14)
+
+    four_day_gap = _wrist_readings(
+        [
+            ("2025-03-06", 35.90),
+            ("2025-03-07", 35.90),
+            ("2025-03-08", 35.90),
+            ("2025-03-12", 35.95),
+            ("2025-03-13", 35.90),
+            ("2025-03-14", 35.90),
+            ("2025-03-15", 36.30),
+            ("2025-03-16", 36.35),
+            ("2025-03-17", 36.30),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(four_day_gap, datetime(2025, 3, 1)) is None
+
+    wide_span = _wrist_readings(
+        [
+            ("2025-03-03", 35.90),
+            ("2025-03-05", 35.90),
+            ("2025-03-08", 35.90),
+            ("2025-03-10", 35.90),
+            ("2025-03-13", 35.90),
+            ("2025-03-15", 35.90),
+            ("2025-03-16", 36.30),
+            ("2025-03-17", 36.35),
+            ("2025-03-18", 36.30),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(wide_span, datetime(2025, 3, 1)) is None
+
+
+def test_detect_ovulation_pre_ovulatory_dip_rebound_does_not_trigger_early() -> None:
+    readings = _wrist_readings(
+        [
+            ("2025-02-08", 36.00),
+            ("2025-02-09", 36.05),
+            ("2025-02-10", 35.90),
+            ("2025-02-11", 35.55),
+            ("2025-02-12", 35.90),
+            ("2025-02-13", 35.70),
+            ("2025-02-14", 35.65),
+            ("2025-02-15", 36.00),
+            ("2025-02-16", 36.25),
+            ("2025-02-17", 36.20),
+            ("2025-02-18", 36.15),
+            ("2025-02-19", 36.35),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(readings, datetime(2025, 2, 1)) == date(2025, 2, 15)
+
+
+def test_detect_ovulation_rejects_early_follicular_noise_and_mid_cycle_elevated_start() -> None:
+    too_early = _wrist_readings(
+        [
+            ("2025-04-01", 35.80),
+            ("2025-04-02", 35.80),
+            ("2025-04-03", 35.80),
+            ("2025-04-04", 35.80),
+            ("2025-04-05", 35.80),
+            ("2025-04-06", 35.80),
+            ("2025-04-07", 36.25),
+            ("2025-04-08", 36.30),
+            ("2025-04-09", 36.30),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(too_early, datetime(2025, 4, 1)) is None
+
+    mid_cycle = _wrist_readings(
+        [
+            ("2025-04-17", 35.60),
+            ("2025-04-18", 35.60),
+            ("2025-04-19", 35.70),
+            ("2025-04-20", 35.70),
+            ("2025-04-21", 35.85),
+            ("2025-04-22", 36.15),
+            ("2025-04-23", 36.00),
+            ("2025-04-24", 36.20),
+            ("2025-04-25", 36.30),
+            ("2025-04-26", 36.35),
+        ]
+    )
+    assert detect_ovulation_from_wrist_temp(mid_cycle, datetime(2025, 4, 1)) is None
+
+
+def test_personal_luteal_phase_learning_and_fallback() -> None:
+    def _synth_cycle(start: date, foll_days: int, total_days: int) -> list[tuple[datetime, float]]:
+        return [
+            (
+                datetime(
+                    (start + timedelta(days=offset)).year,
+                    (start + timedelta(days=offset)).month,
+                    (start + timedelta(days=offset)).day,
+                ),
+                35.90 if offset <= foll_days else 36.30,
+            )
+            for offset in range(total_days)
+        ]
+
+    # Consistent 29-day cycles with 15-day luteal phase (ovulation at offset 14).
+    days15 = _menstrual_days_from_gaps("2025-01-01", [29, 29, 29])
+    starts15 = [date(2025, 1, 1), date(2025, 1, 30), date(2025, 2, 28), date(2025, 3, 29)]
+    readings15 = (
+        _synth_cycle(starts15[0], 14, 29)
+        + _synth_cycle(starts15[1], 14, 29)
+        + _synth_cycle(starts15[2], 14, 29)
+        + _synth_cycle(starts15[3], 14, 19)
+    )
+    assert (
+        estimate_personal_luteal_phase_days(
+            [datetime(s.year, s.month, s.day) for s in starts15], readings15
+        )
+        == 15
+    )
+
+    summary = summarize_menstrual_cycle(days15, wrist_readings=readings15)
+    assert summary["prediction_calibrated_by_ovulation"] is True
+    assert summary["detected_ovulation_date"] == "2025-04-12"
+    assert summary["estimated_luteal_phase_days"] == 15
+    assert summary["predicted_next_period_start_date"] == "2025-04-27"
+    assert "personal 15-day luteal phase" in summary["prediction_note"]
+
+    # < 2 completed cycles -> None (falls back to default 14d).
+    assert (
+        estimate_personal_luteal_phase_days(
+            [datetime(starts15[0].year, starts15[0].month, starts15[0].day),
+             datetime(starts15[1].year, starts15[1].month, starts15[1].day)],
+            readings15,
+        )
+        is None
+    )
+
+    # Single-cycle history (len(starts) == 1) stays uncalibrated even with a valid shift.
+    single_day = [MenstrualDay("m-single", "2025-01-01T12:00:00Z", [MenstrualSample("", "", "medium")])]
+    single_summary = summarize_menstrual_cycle(single_day, wrist_readings=_synth_cycle(starts15[0], 14, 20))
+    assert single_summary["prediction_calibrated_by_ovulation"] is False
+    assert single_summary["predicted_next_period_start_date"] is None
+
+    # Short 12-day luteal user (28d cycles, ovulation at offset 16 -> luteal 12d).
+    starts12 = [date(2025, 5, 1), date(2025, 5, 29), date(2025, 6, 26)]
+    readings12 = _synth_cycle(starts12[0], 16, 28) + _synth_cycle(starts12[1], 16, 28)
+    assert (
+        estimate_personal_luteal_phase_days(
+            [datetime(s.year, s.month, s.day) for s in starts12], readings12
+        )
+        == 12
+    )
+
+    # Observed 10d luteal clamps to 11; missed-month 58d gap (44d luteal) ignored.
+    starts_clamp = [date(2025, 7, 1), date(2025, 7, 25), date(2025, 8, 18), date(2025, 10, 15)]
+    readings_clamp = (
+        _synth_cycle(starts_clamp[0], 14, 24)
+        + _synth_cycle(starts_clamp[1], 14, 24)
+        + _synth_cycle(starts_clamp[2], 14, 24)
+    )
+    assert (
+        estimate_personal_luteal_phase_days(
+            [datetime(s.year, s.month, s.day) for s in starts_clamp], readings_clamp
+        )
+        == 11
+    )
+
+
+def test_detect_ovulation_delayed_ovulation_in_long_cycle() -> None:
+    readings = _wrist_readings(
+        [(f"2025-05-{d:02d}", 35.65) for d in range(24, 31)]
+        + [("2025-05-31", 35.95), ("2025-06-01", 36.05), ("2025-06-02", 36.15)]
+    )
+    assert detect_ovulation_from_wrist_temp(readings, datetime(2025, 5, 1)) == date(2025, 5, 30)
+
+
+def test_sensiplan_fallback_rise_slow_rise_fever_and_empirical_bayes() -> None:
+    """Parity vectors mirroring Swift's Vectors 7-10 (100% synthetic fixtures)."""
+    base_jun = _wrist_readings([(f"2025-06-{d:02d}", 35.90) for d in range(6, 12)])
+    fallback = base_jun + _wrist_readings(
+        [("2025-06-12", 36.25), ("2025-06-13", 35.95), ("2025-06-14", 36.25), ("2025-06-15", 36.30)]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(fallback, datetime(2025, 6, 1)) == (
+        date(2025, 6, 11),
+        "fallback_rise",
+    )
+    # Mildly noisy DPO 5 (+0.12 C) does not cause triple-flip retraction.
+    assert detect_ovulation_shift_from_wrist_temp(
+        fallback + _wrist_readings([("2025-06-16", 36.02)]), datetime(2025, 6, 1)
+    ) == (date(2025, 6, 11), "fallback_rise")
+    # Cold-sensor artifact (-1.5 C) rejected.
+    cold_fb = base_jun + _wrist_readings(
+        [("2025-06-12", 36.25), ("2025-06-13", 34.40), ("2025-06-14", 36.25), ("2025-06-15", 36.30)]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(cold_fb, datetime(2025, 6, 1)) is None
+    # Internal >2d gap inside 4-point run rejected.
+    wide_fb = base_jun + _wrist_readings(
+        [("2025-06-12", 36.25), ("2025-06-15", 35.95), ("2025-06-16", 36.25), ("2025-06-17", 36.30)]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(wide_fb, datetime(2025, 6, 1)) is None
+
+    # Slow Rise detected & 2-night warm drift rejected.
+    base_jul = _wrist_readings([(f"2025-07-{d:02d}", 35.90) for d in range(6, 12)])
+    slow_rise = base_jul + _wrist_readings(
+        [("2025-07-12", 36.06), ("2025-07-13", 36.12), ("2025-07-14", 36.24), ("2025-07-15", 36.28)]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(slow_rise, datetime(2025, 7, 1)) == (
+        date(2025, 7, 11),
+        "slow_rise",
+    )
+    drift_base = _wrist_readings(
+        [
+            ("2025-07-06", 35.90), ("2025-07-07", 35.90), ("2025-07-08", 35.90),
+            ("2025-07-09", 35.90), ("2025-07-10", 36.06), ("2025-07-11", 36.06),
+            ("2025-07-12", 36.08), ("2025-07-13", 36.12), ("2025-07-14", 36.24), ("2025-07-15", 36.28),
+        ]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(drift_base, datetime(2025, 7, 1)) is None
+
+    # Causal acute fever (> +1.00 C) stripped so it never poisons the follicular baseline.
+    with_fever = _wrist_readings(
+        [(f"2025-08-{d:02d}", 37.10 if d in (11, 12) else 35.90) for d in range(2, 17)]
+        + [("2025-08-17", 36.25), ("2025-08-18", 36.30), ("2025-08-19", 36.28)]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(with_fever, datetime(2025, 8, 1)) == (
+        date(2025, 8, 16),
+        "standard",
+    )
+
+    # Transient 3-night illness blip collapsing back to baseline is rejected.
+    transient_blip = _wrist_readings(
+        [(f"2025-08-{d:02d}", 35.90) for d in range(2, 10)]
+        + [
+            ("2025-08-10", 36.30), ("2025-08-11", 36.32), ("2025-08-12", 36.28),
+            ("2025-08-13", 35.92), ("2025-08-14", 35.88),
+        ]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(transient_blip, datetime(2025, 8, 1)) is None
+
+    # IEEE-754 exact boundary (35.60 + 0.20 = 35.800000000000004) passes via eps.
+    ieee_boundary = _wrist_readings(
+        [(f"2025-08-{d:02d}", 35.60) for d in range(5, 11)]
+        + [("2025-08-11", 35.80), ("2025-08-12", 35.80), ("2025-08-13", 35.80)]
+    )
+    assert detect_ovulation_from_wrist_temp(ieee_boundary, datetime(2025, 8, 1)) == date(2025, 8, 10)
+
+    # Empirical Bayes shrinkage removes small-sample upward .5 bias: [14, 15] -> 14 (not 15).
+    def _synth(start: date, foll: int, total: int) -> list[tuple[datetime, float]]:
+        return [
+            (
+                datetime((start + timedelta(days=o)).year, (start + timedelta(days=o)).month, (start + timedelta(days=o)).day),
+                35.90 if o <= foll else 36.30,
+            )
+            for o in range(total)
+        ]
+
+    s0, s1 = date(2025, 1, 1), date(2025, 1, 29)
+    est = estimate_personal_luteal_phase(
+        [datetime(2025, 1, 1), datetime(2025, 1, 29), datetime(2025, 2, 27)],
+        _synth(s0, 14, 28) + _synth(s1, 14, 29),
+    )
+    assert est == (14, 2)
+
+    # Summary exposes pattern and observation count cleanly.
+    days = _menstrual_days_from_gaps("2025-01-01", [28, 29])
+    summary = summarize_menstrual_cycle(
+        days,
+        wrist_readings=_synth(s0, 14, 28)
+        + _synth(s1, 14, 29)
+        + _wrist_readings(
+            [(f"2025-03-{d:02d}", 35.90) for d in range(4, 10)]
+            + [("2025-03-10", 36.25), ("2025-03-11", 35.95), ("2025-03-12", 36.25), ("2025-03-13", 36.30)]
+        ),
+    )
+    assert summary["prediction_calibrated_by_ovulation"] is True
+    assert summary["detected_ovulation_date"] == "2025-03-09"
+    assert summary["ovulation_detection_pattern"] == "fallback_rise"
+    assert summary["estimated_luteal_phase_days"] == 14
+    assert summary["luteal_phase_observations_count"] == 2
+    assert summary["predicted_next_period_start_date"] == "2025-03-23"
+
+    # Direct .5 tie-breaking toward 14d physiological prior.
+    assert _round_ties_toward_prior(13.5) == 14
+    assert _round_ties_toward_prior(14.5) == 14
+    assert _round_ties_toward_prior(12.5) == 13
+    assert _round_ties_toward_prior(15.5) == 15
+
+    # Winsorization (+-3d around user median): [11, 11, 11, 18] clips 18 -> 14, yielding 12 (not 13).
+    w0 = date(2025, 1, 1)
+    w1 = w0 + timedelta(days=25)
+    w2 = w1 + timedelta(days=25)
+    w3 = w2 + timedelta(days=25)
+    w4 = w3 + timedelta(days=32)
+    w_est = estimate_personal_luteal_phase(
+        [datetime(d.year, d.month, d.day) for d in (w0, w1, w2, w3, w4)],
+        _synth(w0, 14, 25) + _synth(w1, 14, 25) + _synth(w2, 14, 25) + _synth(w3, 14, 32),
+    )
+    assert w_est == (12, 4)
+
+    # Sharp-step guard: clean rebound + sharp step defers to Standard at index + 1,
+    # and a sharp step failing sustain at index + 1 never falls through to Slow Rise at index.
+    clean_sharp = base_jul + _wrist_readings(
+        [("2025-07-12", 36.05), ("2025-07-13", 36.25), ("2025-07-14", 36.25), ("2025-07-15", 36.28)]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(clean_sharp, datetime(2025, 7, 1)) == (
+        date(2025, 7, 12),
+        "standard",
+    )
+    failed_sustain_sharp = base_jul + _wrist_readings(
+        [
+            ("2025-07-12", 36.05), ("2025-07-13", 36.25), ("2025-07-14", 36.25),
+            ("2025-07-15", 36.25), ("2025-07-16", 36.25), ("2025-07-17", 36.00), ("2025-07-18", 36.00),
+        ]
+    )
+    assert detect_ovulation_shift_from_wrist_temp(failed_sustain_sharp, datetime(2025, 7, 1)) is None
 
 
 def test_summarize_menstrual_cycle_groups_contiguous_bleeding_into_one_cycle() -> None:
@@ -3330,9 +3730,272 @@ def test_sleep_detail_in_bed_only_night_carries_the_same_labels(tmp_path: Path) 
     assert newest["duration_label"] == "no sleep data"
     assert newest["in_bed_minutes"] == 420
     assert newest["total_sleep_minutes"] == 0
+    assert newest["awakenings"] is None
+    assert newest["longest_sleep_bout_minutes"] is None
 
     assert older["duration_label"] == "7h00m"
     assert older["total_sleep_minutes"] == 420
+    assert older["awakenings"] == 0
+
+
+def test_sleep_detail_motion_extended_and_in_bed_with_stray_awake_leave_awakenings_null(
+    tmp_path: Path,
+) -> None:
+    service, cloud, public_key = _bound_service(tmp_path)
+    motion_ext_payload = {
+        "session": {
+            "sessionDate": "2026-10-19T16:00:00Z",
+            "bedtime": "2026-10-19T14:06:00Z",
+            "wakeTime": "2026-10-19T23:30:00Z",
+            "provenance": "healthkitSleep",
+            "timeZoneIdentifier": "Asia/Shanghai",
+            "timeZoneUTCOffsetSeconds": 28800,
+            "motionExtension": {
+                "startDate": "2026-10-19T17:16:00Z",
+                "endDate": "2026-10-19T23:30:00Z",
+            },
+            "samples": [
+                {
+                    "startDate": "2026-10-19T14:06:00Z",
+                    "endDate": "2026-10-19T15:06:00Z",
+                    "stage": "asleepDeep",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-19T15:06:00Z",
+                    "endDate": "2026-10-19T17:16:00Z",
+                    "stage": "asleepCore",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-19T17:16:00Z",
+                    "endDate": "2026-10-19T23:30:00Z",
+                    "stage": "asleepUnspecified",
+                    "sourceID": "com.vaultbeat.motion-extension",
+                },
+            ],
+        },
+        "heartRateSamples": [],
+        "respiratoryRateSamples": [],
+    }
+    in_bed_stray_awake = {
+        "session": {
+            "sessionDate": "2026-10-20T16:00:00Z",
+            "bedtime": "2026-10-20T18:04:00Z",
+            "wakeTime": "2026-10-21T03:19:00Z",
+            "provenance": "healthkitSleep",
+            "timeZoneIdentifier": "Asia/Shanghai",
+            "timeZoneUTCOffsetSeconds": 28800,
+            "samples": [
+                {
+                    "startDate": "2026-10-20T18:04:00Z",
+                    "endDate": "2026-10-21T03:19:00Z",
+                    "stage": "inBed",
+                },
+                {
+                    "startDate": "2026-10-20T21:00:00Z",
+                    "endDate": "2026-10-20T21:10:00Z",
+                    "stage": "awake",
+                },
+            ],
+        },
+        "heartRateSamples": [],
+        "respiratoryRateSamples": [],
+    }
+    cloud.envelopes = [
+        _make_envelope(
+            public_key,
+            json.dumps(motion_ext_payload).encode(),
+            metric_type="sleep",
+            envelope_id="env-sleep-motion-ext",
+            blob_id="blob-sleep-motion-ext",
+            owner_user_id=_TEST_OWNER,
+        ),
+        _make_envelope(
+            public_key,
+            json.dumps(in_bed_stray_awake).encode(),
+            metric_type="sleep",
+            envelope_id="env-sleep-inbed-awake",
+            blob_id="blob-sleep-inbed-awake",
+            owner_user_id=_TEST_OWNER,
+        ),
+    ]
+
+    summary = asyncio.run(service.sleep_detail_records(limit=5, owner="a1a1"))
+    by_day = {n["local_date"]: n for n in summary["nights"]}
+
+    ext = by_day["2026-10-20"]
+    assert ext["motion_extended"] is True
+    assert ext["has_stage_detail"] is True
+    assert ext["awake_minutes"] is None
+    assert ext["awakenings"] is None
+    assert ext["longest_sleep_bout_minutes"] is None
+
+    inbed = by_day["2026-10-21"]
+    assert inbed["is_in_bed_only"] is True
+    assert inbed["awake_minutes"] is None
+    assert inbed["awakenings"] is None
+    assert inbed["longest_sleep_bout_minutes"] is None
+
+
+def test_sleep_awake_minutes_excludes_leading_pre_sleep_and_trailing_post_wake_samples(
+    tmp_path: Path,
+) -> None:
+    """M2 regression (#184): `awake_minutes` in `sleep_detail_records`, `sleep_night_row`,
+    and `awake_in_sleep_minutes` counts only mid-night awake intervals strictly inside
+    `(first_sleep_start, last_sleep_end)` — never pre-sleep or post-wake `.awake`."""
+    from vaultbeat_mcp_local.analysis import daily_series, lookup
+
+    service, cloud, public_key = _bound_service(tmp_path)
+    night_with_edge_and_midnight_awake = {
+        "session": {
+            "sessionDate": "2026-10-22T16:00:00Z",
+            "bedtime": "2026-10-22T15:00:00Z",
+            "wakeTime": "2026-10-22T22:00:00Z",
+            "provenance": "healthkitSleep",
+            "timeZoneIdentifier": "Asia/Shanghai",
+            "timeZoneUTCOffsetSeconds": 28800,
+            "samples": [
+                # Leading pre-sleep awake (15m) — must NOT count toward awake_minutes
+                {
+                    "startDate": "2026-10-22T14:45:00Z",
+                    "endDate": "2026-10-22T15:00:00Z",
+                    "stage": "awake",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-22T15:00:00Z",
+                    "endDate": "2026-10-22T18:00:00Z",
+                    "stage": "asleepDeep",
+                    "sourceID": "com.apple.health.watch",
+                },
+                # True mid-night awake (5m) — overlapping duplicate must merge, not double-count
+                {
+                    "startDate": "2026-10-22T18:00:00Z",
+                    "endDate": "2026-10-22T18:05:00Z",
+                    "stage": "awake",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-22T18:02:00Z",
+                    "endDate": "2026-10-22T18:05:00Z",
+                    "stage": "awake",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-22T18:05:00Z",
+                    "endDate": "2026-10-22T22:00:00Z",
+                    "stage": "asleepCore",
+                    "sourceID": "com.apple.health.watch",
+                },
+                # Trailing post-wake awake (20m) — must NOT count toward awake_minutes
+                {
+                    "startDate": "2026-10-22T22:00:00Z",
+                    "endDate": "2026-10-22T22:20:00Z",
+                    "stage": "awake",
+                    "sourceID": "com.apple.health.watch",
+                },
+            ],
+        },
+        "heartRateSamples": [],
+        "respiratoryRateSamples": [],
+    }
+    unbroken_night_with_edge_awake_only = {
+        "session": {
+            "sessionDate": "2026-10-23T16:00:00Z",
+            "bedtime": "2026-10-23T15:00:00Z",
+            "wakeTime": "2026-10-23T22:00:00Z",
+            "provenance": "healthkitSleep",
+            "timeZoneIdentifier": "Asia/Shanghai",
+            "timeZoneUTCOffsetSeconds": 28800,
+            "samples": [
+                {
+                    "startDate": "2026-10-23T14:45:00Z",
+                    "endDate": "2026-10-23T15:00:00Z",
+                    "stage": "awake",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-23T15:00:00Z",
+                    "endDate": "2026-10-23T18:00:00Z",
+                    "stage": "asleepDeep",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-23T18:00:00Z",
+                    "endDate": "2026-10-23T22:00:00Z",
+                    "stage": "asleepCore",
+                    "sourceID": "com.apple.health.watch",
+                },
+                {
+                    "startDate": "2026-10-23T22:00:00Z",
+                    "endDate": "2026-10-23T22:20:00Z",
+                    "stage": "awake",
+                    "sourceID": "com.apple.health.watch",
+                },
+            ],
+        },
+        "heartRateSamples": [],
+        "respiratoryRateSamples": [],
+    }
+    cloud.envelopes = [
+        _make_envelope(
+            public_key,
+            json.dumps(night_with_edge_and_midnight_awake).encode(),
+            metric_type="sleep",
+            envelope_id="env-sleep-edge-mid",
+            blob_id="blob-sleep-edge-mid",
+            owner_user_id=_TEST_OWNER,
+        ),
+        _make_envelope(
+            public_key,
+            json.dumps(unbroken_night_with_edge_awake_only).encode(),
+            metric_type="sleep",
+            envelope_id="env-sleep-edge-only",
+            blob_id="blob-sleep-edge-only",
+            owner_user_id=_TEST_OWNER,
+        ),
+    ]
+
+    detail = asyncio.run(service.sleep_detail_records(limit=5, owner="a1a1"))
+    detail_by_day = {n["local_date"]: n for n in detail["nights"]}
+    assert detail_by_day["2026-10-23"]["awake_minutes"] == 5
+    assert detail_by_day["2026-10-24"]["awake_minutes"] == 0
+    assert detail_by_day["2026-10-24"]["awakenings"] == 0
+
+    nights_summary = asyncio.run(service.sleep_nights(limit=5, owner="a1a1"))
+    rows_by_day = {n["local_date"]: n for n in nights_summary["nights"]}
+    assert rows_by_day["2026-10-23"]["awake_minutes"] == 5
+    assert rows_by_day["2026-10-24"]["awake_minutes"] == 0
+    assert rows_by_day["2026-10-24"]["awakenings"] == 0
+
+    spec = lookup("awake_in_sleep_minutes")
+    assert spec is not None
+    points, consumed = daily_series(nights_summary, spec)
+    assert consumed == 2
+    assert points["2026-10-23"] == 5
+    assert points["2026-10-24"] == 0
+
+
+def test_sleep_continuity_ignores_zero_duration_mid_night_awake_samples() -> None:
+    """Parity (#184): zero-duration degenerate `awake` samples (`end <= start`)
+    strictly inside `(first_start, last_end)` must be ignored by `_sleep_continuity`
+    just as `_mid_night_awake_minutes` and iOS `midNightAwakeSamples` ignore them,
+    and must not break `longest_sleep_bout_minutes`."""
+    from vaultbeat_mcp_local.service import _mid_night_awake_minutes, _sleep_continuity
+
+    asleep_stages = {"asleepCore", "asleepDeep", "asleepREM", "asleepUnspecified"}
+    base = 1_792_700_000.0
+    intervals = [
+        (base, base + 7200, "asleepCore"),
+        (base + 7200, base + 7200, "awake"),  # zero-duration degenerate sample
+        (base + 7200, base + 14400, "asleepDeep"),
+    ]
+    awakenings, longest_bout = _sleep_continuity(intervals, asleep_stages)
+    awake_min = _mid_night_awake_minutes(intervals, asleep_stages)
+    assert awakenings == 0
+    assert awake_min == 0
+    assert longest_bout == 240
 
 
 def test_sleep_detail_reads_a_night_by_date(tmp_path: Path) -> None:
@@ -4777,6 +5440,7 @@ _NON_READ_SERVICE_COROUTINES = frozenset(
         "log_strength_entry",
         "log_symptom",
         "log_weight_entry",
+        "create_pairing_session",  # binding lifecycle: requests optional 6-character pairing code
         "poll_once",  # binding lifecycle
         "poll_until_bound",
         "report_bind_started",  # binding lifecycle: tells the phone bind started (#106)
@@ -5459,6 +6123,7 @@ def test_night_row_keeps_unmeasured_as_null_never_zero() -> None:
         "stage_minutes": {"inBed": 450}, "in_bed_minutes": 450,
     })
     assert unworn["asleep_minutes"] is None and unworn["deep_minutes"] is None
+    assert unworn["awake_minutes"] is None and unworn["awakenings"] is None
     assert unworn["is_in_bed_only"] is True
 
     phone_only = sleep_night_row({
@@ -5468,6 +6133,7 @@ def test_night_row_keeps_unmeasured_as_null_never_zero() -> None:
     })
     assert phone_only["asleep_minutes"] == 400
     assert phone_only["deep_minutes"] is None and phone_only["deep_percent"] is None
+    assert phone_only["awake_minutes"] is None and phone_only["awakenings"] is None
     assert phone_only["no_stage_detail"] is True
 
 

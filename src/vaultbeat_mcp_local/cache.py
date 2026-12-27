@@ -8,7 +8,7 @@ import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, NoReturn
 
 from vaultbeat_mcp_local.store import write_secret_file
 
@@ -75,6 +75,50 @@ def _ttl_from_env(default: float) -> float:
         return default
 
 
+def _readonly_cache_error(*_args: Any, **_kwargs: Any) -> NoReturn:
+    raise TypeError("Cached record container is read-only; copy before mutating")
+
+
+class _FrozenDict(dict[str, Any]):
+    """Read-only dict subclass preventing caller mutation aliasing of `_mem_cache`."""
+
+    __setitem__ = _readonly_cache_error
+    __delitem__ = _readonly_cache_error
+    clear = _readonly_cache_error
+    pop = _readonly_cache_error
+    popitem = _readonly_cache_error
+    setdefault = _readonly_cache_error
+    update = _readonly_cache_error
+    __ior__ = _readonly_cache_error
+
+
+class _FrozenList(list[Any]):
+    """Read-only list subclass preventing caller mutation aliasing of `_mem_cache`."""
+
+    __setitem__ = _readonly_cache_error
+    __delitem__ = _readonly_cache_error
+    append = _readonly_cache_error
+    clear = _readonly_cache_error
+    extend = _readonly_cache_error
+    insert = _readonly_cache_error
+    pop = _readonly_cache_error
+    remove = _readonly_cache_error
+    reverse = _readonly_cache_error
+    sort = _readonly_cache_error
+    __iadd__ = _readonly_cache_error
+    __imul__ = _readonly_cache_error
+
+
+def _freeze_json(value: Any) -> Any:
+    """Recursively freeze decoded JSON dicts/lists once on cache populate."""
+    val_type = type(value)
+    if val_type is dict:
+        return _FrozenDict((k, _freeze_json(v)) for k, v in value.items())
+    if val_type is list:
+        return _FrozenList(_freeze_json(v) for v in value)
+    return value
+
+
 class PersistedCacheState(NamedTuple):
     """Full on-disk snapshot for catalog/incremental sync.
 
@@ -116,6 +160,14 @@ class LocalRecordCache:
         self.ttl_seconds = (
             _ttl_from_env(DEFAULT_TTL_SECONDS) if ttl_seconds is None else max(ttl_seconds, 0.0)
         )
+        # Stat-validated in-process snapshot cache keyed by metric_type ->
+        # ((st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size), frozen_json_dict).
+        # Avoids repeatedly reading and json.loads()-ing multi-MB `records-*.json`
+        # files across series and sequential tool calls while preventing caller
+        # mutation aliasing and immediately observing cross-process replacements.
+        self._mem_cache: dict[
+            str | None, tuple[tuple[int, int, int, int, int], dict[str, Any]]
+        ] = {}
         self._sweep_abandoned_temps()
         self._sweep_stale_unfiltered()
 
@@ -180,6 +232,7 @@ class LocalRecordCache:
                             _LOG.warning(
                                 "Could not remove stale %s (%s)", path.name, type(error).__name__
                             )
+                        self._mem_cache.pop(None, None)
                         try:
                             self._fresh_path(None).unlink()
                         except FileNotFoundError:
@@ -276,6 +329,60 @@ class LocalRecordCache:
             return False
         return expected_size is None or st.st_size == expected_size
 
+    def _read_snapshot_json(self, metric_type: str | None, path: Path) -> dict[str, Any] | None:
+        """Read and parse `records-<kind>.json`, reusing a frozen in-process copy
+        when `(st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size)` is unchanged.
+
+        On a cache miss, opens the file once and calls `os.fstat(handle.fileno())`
+        on the exact descriptor read, closing the stat-before-read TOCTOU window
+        against concurrent atomic replacements.
+        """
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            self._mem_cache.pop(metric_type, None)
+            return None
+        except OSError as error:
+            self._mem_cache.pop(metric_type, None)
+            _LOG.warning("Discarding unreadable cache %s: %s", path.name, type(error).__name__)
+            return None
+
+        sig = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+        cached = self._mem_cache.get(metric_type)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                fst = os.fstat(handle.fileno())
+                actual_sig = (
+                    fst.st_dev,
+                    fst.st_ino,
+                    fst.st_mtime_ns,
+                    fst.st_ctime_ns,
+                    fst.st_size,
+                )
+                if cached is not None and cached[0] == actual_sig:
+                    return cached[1]
+                raw = json.loads(handle.read())
+        except FileNotFoundError:
+            self._mem_cache.pop(metric_type, None)
+            return None
+        except (OSError, json.JSONDecodeError) as error:
+            self._mem_cache.pop(metric_type, None)
+            _LOG.warning("Discarding unreadable cache %s: %s", path.name, type(error).__name__)
+            return None
+
+        if not isinstance(raw, dict):
+            self._mem_cache.pop(metric_type, None)
+            return None
+        frozen = _freeze_json(raw)
+        if not isinstance(frozen, dict):  # pragma: no cover
+            self._mem_cache.pop(metric_type, None)
+            return None
+        self._mem_cache[metric_type] = (actual_sig, frozen)
+        return frozen
+
     def load(
         self,
         *,
@@ -309,15 +416,8 @@ class LocalRecordCache:
                     return None
                 fresh_override = float(stamp_fetched)
 
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, json.JSONDecodeError) as error:
-            _LOG.warning("Discarding unreadable cache %s: %s", path.name, type(error).__name__)
-            return None
-
-        if not isinstance(raw, dict) or raw.get("server_id") != server_id:
+        raw = self._read_snapshot_json(metric_type, path)
+        if raw is None or raw.get("server_id") != server_id:
             return None
         stored_fp = raw.get("identity_fingerprint")
         if (
@@ -393,14 +493,8 @@ class LocalRecordCache:
         if not self.enabled:
             return None
         path = self._path(metric_type)
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return None
-        except (OSError, json.JSONDecodeError) as error:
-            _LOG.warning("Discarding unreadable cache %s: %s", path.name, type(error).__name__)
-            return None
-        if not isinstance(raw, dict) or raw.get("server_id") != server_id:
+        raw = self._read_snapshot_json(metric_type, path)
+        if raw is None or raw.get("server_id") != server_id:
             return None
         records = raw.get("records")
         if not isinstance(records, list):
@@ -408,9 +502,8 @@ class LocalRecordCache:
         errors = raw.get("errors")
         if not isinstance(errors, list):
             errors = []
-        digest = raw.get("digest")
-        if not isinstance(digest, dict):
-            digest = None
+        raw_digest = raw.get("digest")
+        digest = dict(raw_digest) if isinstance(raw_digest, dict) else None
         xmins_raw = raw.get("blob_xmins")
         blob_xmins: dict[str, str] = {}
         if isinstance(xmins_raw, dict):
@@ -521,6 +614,10 @@ class LocalRecordCache:
                     harden_parent=True,
                     mtime=started_at,
                 )
+                # Drop any stale in-memory copy rather than caching the caller's
+                # live mutable `payload` containers; the next read parses once
+                # from the freshly written JSON and caches the unaliased snapshot.
+                self._mem_cache.pop(metric_type, None)
                 stamp = self._read_fresh_stamp(metric_type)
                 stamp_newer = False
                 if started_at is not None and stamp is not None:
@@ -640,6 +737,7 @@ class LocalRecordCache:
         directory holds nothing else.
         """
 
+        self._mem_cache.clear()
         try:
             entries = list(self.directory.glob("records-*"))
         except OSError as error:

@@ -18,7 +18,7 @@ The cloud stores ciphertext it cannot read. The key that opens it is generated o
 
 - **The Vaultbeat iOS app**, 1.2.3 or newer, signed in — [App Store](https://apps.apple.com/app/id6759241985?pt=128558141&ct=dev&mt=8)
 - **[uv](https://docs.astral.sh/uv/)** (for `uvx`). The server needs Python 3.11+, and `uvx` downloads a suitable interpreter by itself if your system Python is older.
-- **Vaultbeat Pro for agent access.** Pairing a machine starts a free trial of the AI interface; after that, reads and writes need Pro, bought in the iOS app (Settings → Unlock Vaultbeat Pro). When access lapses, nothing on your iPhone is deleted (cloud copies follow the retention policy in the [Privacy Policy](https://vaultbeat.app/privacy)), and buying Pro resumes this machine without re-pairing.
+- **Vaultbeat Pro for agent access.** A free trial of the AI interface starts when your AI makes its first successful health data read; after that, reads and writes need Pro, bought in the iOS app (Settings → Unlock Vaultbeat Pro). When access lapses, nothing on your iPhone is deleted (cloud copies follow the retention policy in the [Privacy Policy](https://vaultbeat.app/privacy)), and buying Pro resumes this machine without re-pairing.
 
 How much history this server can read is decided by what the app uploads. With Pro, that is your whole history. A trial uploads your whole history on app 1.2.9 and later, and your last 7 days on 1.2.8 and earlier. Without either, app 1.2.8 and earlier upload your last 7 days and app 1.2.9 and later upload nothing. So a short history is usually a plan boundary, not a sync delay — `vaultbeat_doctor` tells the causes apart.
 
@@ -30,9 +30,22 @@ How much history this server can read is decided by what the app uploads. With P
 uvx vaultbeat-apple-health@latest bind
 ```
 
-It prints a QR code and waits. In the Vaultbeat app open **MCP tab → Connect an AI server** and scan it. The command waits 5 minutes (`--timeout` to change); once scanned there are 10 minutes to finish.
+It displays a **6-character pairing code** (for example `K8M-4P2`), opens an offline high-resolution QR page in your browser on desktop (`--no-browser` to skip), and prints a terminal QR code while waiting. In the Vaultbeat app open **MCP tab → Connect an AI server** and either enter the 6-character code or scan the QR code. By default, `bind` keeps waiting until approved on your iPhone with no artificial timeout (stopping only on a real network outage or Ctrl+C; pass `--timeout` to cap it), and automatically rotates to a fresh 6-character code & QR every 10 minutes so old screenshots cannot be reused.
+
+When run in an interactive terminal, `bind` also offers to configure your detected local AI clients right after pairing succeeds (`--no-setup` to skip).
 
 **2. Add the server to your MCP client.**
+
+Automatic setup (supports Claude Desktop, Cursor, Claude Code, Codex, Gemini CLI, and Windsurf — creates a timestamped `.bak` backup before editing any existing file):
+
+```bash
+uvx vaultbeat-apple-health@latest setup --list                 # inspect detected clients
+uvx vaultbeat-apple-health@latest setup --dry-run              # preview without writing
+uvx vaultbeat-apple-health@latest setup                        # interactive confirmation
+uvx vaultbeat-apple-health@latest setup --client cursor --yes  # non-interactive write
+```
+
+Or configure manually:
 
 Claude Code, as a plugin (adds the server and a setup guide that walks Claude through pairing):
 
@@ -60,17 +73,24 @@ Claude Desktop — add to `claude_desktop_config.json` (macOS: `~/Library/Applic
 }
 ```
 
-Claude Desktop does not inherit your shell's `PATH`. If it reports that `uvx` cannot be found, put the absolute path from `which uvx` in `"command"`.
+Claude Desktop does not inherit your shell's `PATH`. If it reports that `uvx` cannot be found, put the absolute path from `which uvx` in `"command"` (`setup` resolves this automatically).
 
 Any other MCP client: run `uvx vaultbeat-apple-health@latest serve --transport stdio` as a stdio server. The `@latest` matters — without it `uvx` keeps running whichever version it cached first.
 
-**Windows 11 (Smart App Control / strict Defender):** if Windows blocks the unsigned `vaultbeat-apple-health.exe` stub or `uv`'s standalone Python, install official signed Python 3.11+ from python.org or the Microsoft Store and launch via `--python-preference only-system`:
+### Windows 11 (Smart App Control / strict Defender)
+
+If Windows Smart App Control blocks the unsigned `vaultbeat-apple-health.exe` launcher or `uv`'s standalone Python binary, install official signed Python 3.11+ from [python.org](https://www.python.org/downloads/windows/) or the Microsoft Store and invoke Vaultbeat with `--python-preference only-system`:
 
 ```bash
 uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli bind
+uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli setup
 uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli doctor
 claude mcp add vaultbeat-health -- uvx --python-preference only-system --from vaultbeat-apple-health@latest python -m vaultbeat_mcp_local.cli serve --transport stdio
 ```
+
+On Windows, `bind` and `setup` automatically write the signed system-Python config variant when Smart App Control is active (or whenever you launch via `python -m vaultbeat_mcp_local[.cli]`); pass `--windows-system-python` to force it or `--standard-uvx` to keep the standard entry. From `0.9.6` onward, `python -m vaultbeat_mcp_local` and `python -m vaultbeat_mcp_local.cli` are interchangeable.
+
+Or add the signed-Python variant directly to your MCP client JSON:
 
 ```json
 {
@@ -261,10 +281,11 @@ This is a public repo: never paste health data, pairing codes or account details
 
 ## Development
 
-The command line has six subcommands, and none of them reads health data:
+The command line has seven subcommands, and none of them reads health data:
 
 ```bash
-vaultbeat-apple-health bind      # pair this machine with the iOS app (QR)
+vaultbeat-apple-health bind      # pair this machine with the iOS app (6-character code + QR)
+vaultbeat-apple-health setup     # detect and configure local AI clients
 vaultbeat-apple-health status    # local pairing state
 vaultbeat-apple-health doctor    # self-diagnosis
 vaultbeat-apple-health init      # generate a keypair and config without pairing

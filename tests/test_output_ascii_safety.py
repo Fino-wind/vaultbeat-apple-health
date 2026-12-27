@@ -292,11 +292,19 @@ def test_only_the_qr_alphabet_may_be_non_ascii_at_module_level() -> None:
                     isinstance(argument, ast.Name) and argument.id == "_QR_GLYPHS"
                 ), "print(_QR_GLYPHS) writes the alphabet through the locale encoding"
 
-    from vaultbeat_mcp_local import app_paths
+    from vaultbeat_mcp_local import app_paths, bind_anim
 
     for name, value in vars(app_paths).items():
         if isinstance(value, str) and not name.startswith("__"):
             assert value.isascii(), f"app_paths.{name} reaches CLI stdout: {value!r}"
+
+    bind_non_ascii = {
+        name: value
+        for name, value in vars(bind_anim).items()
+        if isinstance(value, str) and not name.startswith("__") and not value.isascii()
+    }
+    assert set(bind_non_ascii) == {"HALF_BLOCK"}, bind_non_ascii
+    assert bind_non_ascii["HALF_BLOCK"] == "\u2584"
 
 
 def test_argparse_help_is_ascii_for_every_subcommand() -> None:

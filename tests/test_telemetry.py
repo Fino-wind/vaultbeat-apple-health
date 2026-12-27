@@ -88,9 +88,136 @@ def test_errors_carry_codes_we_wrote_but_never_free_text(monkeypatch: pytest.Mon
     assert SECRET not in json.dumps(sender.events)
     calls = {e["properties"]["tool"]: e["properties"] for e in sender.events if e["event"] == "mcp_tool_called"}
     assert calls["soft_fail"]["ok"] is False and calls["soft_fail"]["error_code"] == "mixed_owners"
-    assert "error_code" not in calls["free_text_error"], "free text must not pass as a code"
+    assert calls["free_text_error"]["ok"] is False
+    assert calls["free_text_error"]["error_code"] == "unmapped_tool_error"
     assert calls["boom"]["ok"] is False
     assert calls["boom"]["error_code"] == "unexpected_tool_error"
+
+
+def test_every_failure_shape_emits_safe_non_empty_error_code_with_zero_pii(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers plural Pydantic validation errors, extra-arg refusals, uppercase /
+    overlong / non-string structured errors, cloud cause classification, crypto /
+    storage / timeout errors, and unmapped or degenerate custom exception names."""
+    import httpx
+    from mcp.shared.exceptions import MCPError
+
+    from vaultbeat_mcp_local.client import VaultbeatCloudError, VaultbeatWeightNeedsAppleHealthError
+    from vaultbeat_mcp_local.crypto import (
+        VaultbeatCryptoError,
+        VaultbeatDekMismatchError,
+        VaultbeatEnvelopeNotForMeError,
+    )
+    from vaultbeat_mcp_local.mcp_server import _forbid_unknown_arguments, _surface_wrap
+    from vaultbeat_mcp_local.store import ConfigError
+    from vaultbeat_mcp_local.telemetry import _ERROR_CODE, classify_exception_for_telemetry
+
+    _forbid_unknown_arguments()
+
+    class UnmappedCustomFailure(RuntimeError):
+        pass
+
+    class _123Degenerate(Exception):
+        pass
+
+    # Direct exception classification checks (zero PII from exception message)
+    cloud_proxy = VaultbeatCloudError(f"failed {SECRET}")
+    cloud_proxy.__cause__ = httpx.ProxyError(f"proxy {SECRET}")
+    assert classify_exception_for_telemetry(cloud_proxy)["error_code"] == "cloud_proxy_error"
+
+    cloud_timeout = VaultbeatCloudError(f"failed {SECRET}")
+    cloud_timeout.__cause__ = httpx.ReadTimeout(f"timeout {SECRET}")
+    assert classify_exception_for_telemetry(cloud_timeout)["error_code"] == "cloud_timeout"
+
+    cloud_http_cause = VaultbeatCloudError(f"failed {SECRET}")
+    cloud_http_cause.__cause__ = VaultbeatCloudError(f"upstream {SECRET}", status_code=504)
+    assert classify_exception_for_telemetry(cloud_http_cause)["error_code"] == "http_504"
+
+    assert classify_exception_for_telemetry(httpx.ReadTimeout(SECRET))["error_code"] == "read_timeout"
+    assert classify_exception_for_telemetry(httpx.ConnectError(SECRET))["error_code"] == "connect_error"
+    assert classify_exception_for_telemetry(VaultbeatDekMismatchError(SECRET))["error_code"] == "dek_mismatch"
+    assert classify_exception_for_telemetry(VaultbeatEnvelopeNotForMeError(SECRET))["error_code"] == "envelope_not_for_me"
+    assert classify_exception_for_telemetry(VaultbeatCryptoError(SECRET))["error_code"] == "crypto_error"
+    assert classify_exception_for_telemetry(VaultbeatWeightNeedsAppleHealthError())["error_code"] == "weight_needs_apple_health"
+    assert classify_exception_for_telemetry(ConfigError(SECRET))["error_code"] == "config_error"
+    assert classify_exception_for_telemetry(UnmappedCustomFailure(SECRET))["error_code"] == "unmapped_custom_failure"
+    assert classify_exception_for_telemetry(_123Degenerate(SECRET))["error_code"] == "unexpected_error"
+    assert (
+        classify_exception_for_telemetry(MCPError(-32602, SECRET))["error_code"]
+        == "invalid_arguments"
+    )
+
+    # End-to-end MCP tool invocation checks across SDK validation + structured + unmapped errors
+    sender = _Capture()
+    monkeypatch.setattr(telemetry_module, "telemetry_disabled_reason", lambda *, demo: None)
+    telemetry = Telemetry(account_id=lambda: "acct-uuid", demo=False, transport="stdio", sender=sender)
+    server = MCPServer("t", middleware=[PostHogMiddleware(telemetry)])
+
+    @server.tool()
+    @_surface_wrap
+    async def strict_tool(limit: int = 10) -> dict[str, Any]:
+        return {"limit": limit}
+
+    @server.tool()
+    @_surface_wrap
+    async def uppercase_error() -> dict[str, Any]:
+        return {"error": f"UPPERCASE_ERR_{SECRET}"}
+
+    @server.tool()
+    @_surface_wrap
+    async def dict_error() -> dict[str, Any]:
+        return {"error": {"detail": SECRET}}
+
+    @server.tool()
+    @_surface_wrap
+    async def ok_with_none_error() -> dict[str, Any]:
+        return {"error": None, "rows": []}
+
+    @server.tool()
+    @_surface_wrap
+    async def unmapped_crash() -> dict[str, Any]:
+        raise UnmappedCustomFailure(SECRET)
+
+    @server.tool()
+    @_surface_wrap
+    async def timeout_crash() -> dict[str, Any]:
+        raise httpx.ReadTimeout(SECRET)
+
+    _run(
+        server,
+        [
+            # 2 simultaneous extra/bad arguments -> Pydantic emits plural "2 validation errors for ..."
+            ("strict_tool", {"since": SECRET, "until": SECRET}),
+            ("strict_tool", {"partner": True}),
+            ("uppercase_error", {}),
+            ("dict_error", {}),
+            ("ok_with_none_error", {}),
+            ("unmapped_crash", {}),
+            ("timeout_crash", {}),
+        ],
+    )
+
+    blob = json.dumps(sender.events)
+    assert SECRET not in blob, "PII or invalid arguments leaked into telemetry"
+
+    events = [e["properties"] for e in sender.events if e["event"] == "mcp_tool_called"]
+    assert len(events) == 7
+
+    # Both plural and singular validation errors map cleanly to invalid_arguments
+    assert events[0]["ok"] is False and events[0]["error_code"] == "invalid_arguments"
+    assert events[1]["ok"] is False and events[1]["error_code"] == "invalid_arguments"
+    assert events[2]["ok"] is False and events[2]["error_code"] == "unmapped_tool_error"
+    assert events[3]["ok"] is False and events[3]["error_code"] == "unmapped_tool_error"
+    assert events[4]["ok"] is True and "error_code" not in events[4]
+    assert events[5]["ok"] is False and events[5]["error_code"] == "unmapped_custom_failure"
+    assert events[6]["ok"] is False and events[6]["error_code"] == "read_timeout"
+
+    # Global invariant: EVERY ok=False event carries a non-empty valid identifier error_code
+    for props in events:
+        if props["ok"] is False:
+            assert isinstance(props.get("error_code"), str)
+            assert _ERROR_CODE.match(props["error_code"])
 
 
 def test_failed_tools_emit_safe_non_pii_error_codes_across_sync_async_and_sdk_errors(

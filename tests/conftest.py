@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 
 import pytest
 
+import vaultbeat_mcp_local.client_setup as client_setup_module
 import vaultbeat_mcp_local.store as store_module
 from vaultbeat_mcp_local.demo import DEMO_ENV
 
 
 @pytest.fixture(autouse=True)
-def fake_keychain(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]:
+def reset_windows_python_probe_cache() -> Iterator[None]:
+    """Prevent cached Windows system-Python probes from bleeding across tests."""
+    client_setup_module.clear_windows_system_python_probe_cache()
+    try:
+        yield
+    finally:
+        client_setup_module.clear_windows_system_python_probe_cache()
+
+
+@pytest.fixture(autouse=True)
+def fake_keychain() -> Iterator[dict[tuple[str, str], str]]:
     """Replace the real macOS Keychain with an in-memory dict.
 
-    Monkeypatches ``keyring.set_password``, ``keyring.get_password``, and
-    ``keyring.delete_password`` (imported into ``vaultbeat_mcp_local.store``) so
-    tests never pop a Keychain authorisation dialog and can run headless in CI.
+    Uses a private ``pytest.MonkeyPatch.context()`` rather than the test's
+    shared ``monkeypatch`` fixture so a test calling ``monkeypatch.undo()``
+    cannot accidentally peel off this guard and leak entries into the real
+    macOS login Keychain (root cause of 115 leaked pytest entries in
+    ``com.jiayuan.tether.mcp-local`` on 2026-12-22).
 
     Returns the backing dict so tests can inspect what was stored.
     The dict key is ``(service, username)``; the value is the stored secret.
@@ -32,11 +46,11 @@ def fake_keychain(monkeypatch: pytest.MonkeyPatch) -> dict[tuple[str, str], str]
     def _delete(service: str, username: str) -> None:
         _store.pop((service, username), None)
 
-    monkeypatch.setattr(store_module.keyring, "set_password", _set)
-    monkeypatch.setattr(store_module.keyring, "get_password", _get)
-    monkeypatch.setattr(store_module.keyring, "delete_password", _delete)
-
-    return _store
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(store_module.keyring, "set_password", _set)
+        mp.setattr(store_module.keyring, "get_password", _get)
+        mp.setattr(store_module.keyring, "delete_password", _delete)
+        yield _store
 
 
 @pytest.fixture(autouse=True)

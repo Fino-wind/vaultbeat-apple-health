@@ -1032,14 +1032,16 @@ def _build_hrv_hourly(rng: random.Random) -> list[DecryptedRecord]:
 
 
 def _build_wrist_temp(rng: random.Random) -> list[DecryptedRecord]:
-    """`{dayID, dayStartDate, temperatureDeltaCelsius}` — both partners (#149), one reading a night.
+    """`{dayID, dayStartDate, dayEndDate, temperatureDeltaCelsius}` — both partners (#149), one reading a night.
 
     Note: `temperatureDeltaCelsius` is a wire-contract misnomer that carries
     the absolute sleeping wrist temperature (~35-37 °C). Owner's curve is
     biphasic around ~36.1 °C (`36.02 °C` follicular, `36.45 °C` luteal from
     `_LUTEAL_SHIFT_CYCLE_DAY` onward) so `detect_ovulation_from_wrist_temp`
-    fires and re-anchors the next-period prediction to `ovulation + 14`.
-    Noise stays at ±0.03 °C so the +0.15 °C 3-over-6 shift detector never trips
+    fires and re-anchors the next-period prediction using the learned personal
+    luteal phase. Explicit `dayEndDate: _noon(day)` keeps wake-day attribution
+    identical across every timezone from UTC-12 to UTC+11.
+    Noise stays at ±0.03 °C so the +0.20 °C 3-over-6 shift detector never trips
     a false shift early in the follicular phase. Partner carries 30 nights
     around ~36.25 °C.
     """
@@ -1052,6 +1054,7 @@ def _build_wrist_temp(rng: random.Random) -> list[DecryptedRecord]:
         payload = {
             "dayID": f"wrist_temp-{_epoch(day)}",
             "dayStartDate": _noon(day),
+            "dayEndDate": _noon(day),
             "temperatureDeltaCelsius": round(temp, 2),
         }
         out.append(
@@ -1072,6 +1075,7 @@ def _build_wrist_temp(rng: random.Random) -> list[DecryptedRecord]:
                     payload={
                         "dayID": f"wrist_temp-{_epoch(day)}",
                         "dayStartDate": _noon(day),
+                        "dayEndDate": _noon(day),
                         "temperatureDeltaCelsius": round(36.25 + rng.uniform(-0.12, 0.12), 2),
                     },
                     created_at=_uploaded(day),

@@ -240,17 +240,18 @@ def test_get_symptoms_defaults_to_50_and_supports_since_until(
         seen.append(kwargs)
         return {"owners": [], "coverage": {"days_covered": 0, "total_available": 0}}
 
-    monkeypatch.setattr(VaultbeatLocalService, "symptom_summary", spy)
-    run_mcp_server(ConfigStore(tmp_path / "config.json"), transport="stdio")
+    # Scoped context prevents undoing unrelated fixtures (such as fake_keychain).
+    with monkeypatch.context() as mp:
+        mp.setattr(VaultbeatLocalService, "symptom_summary", spy)
+        run_mcp_server(ConfigStore(tmp_path / "config.json"), transport="stdio")
 
-    asyncio.run(tools["get_symptoms"]())
-    assert seen[-1]["limit"] == 50
-    assert seen[-1]["since"] is None and seen[-1]["until"] is None
+        asyncio.run(tools["get_symptoms"]())
+        assert seen[-1]["limit"] == 50
+        assert seen[-1]["since"] is None and seen[-1]["until"] is None
 
-    asyncio.run(tools["get_symptoms"](since="2026-01-01", until="2026-02-01"))
-    assert seen[-1]["limit"] is None
-    assert seen[-1]["since"] == "2026-01-01" and seen[-1]["until"] == "2026-02-01"
-    monkeypatch.undo()
+        asyncio.run(tools["get_symptoms"](since="2026-01-01", until="2026-02-01"))
+        assert seen[-1]["limit"] is None
+        assert seen[-1]["since"] == "2026-01-01" and seen[-1]["until"] == "2026-02-01"
 
     # Real service filtering + coverage + cut_within_range
     service, cloud, public_key = _bound_service_with_owner_identity(tmp_path)

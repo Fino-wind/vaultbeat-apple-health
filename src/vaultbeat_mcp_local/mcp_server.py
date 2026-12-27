@@ -14,6 +14,7 @@ from typing import Any, TypeVar, cast
 from vaultbeat_mcp_local import __version__
 from vaultbeat_mcp_local.app_paths import HEALTH_ACCESS, RESYNC
 from vaultbeat_mcp_local.client import VaultbeatTrialExpiredError
+from vaultbeat_mcp_local.client_setup import active_cli_command
 from vaultbeat_mcp_local.demo import demo_enabled
 from vaultbeat_mcp_local.demo_watermark import watermark_demo_result
 from vaultbeat_mcp_local.prompts import (
@@ -248,20 +249,26 @@ def _surfaced(error: Exception) -> Exception:
     other exception — `tools/base.py` turns it into "Error executing tool <name>"
     and drops the text (verified through `mcp.client.Client` on 2.2.0, GitHub #88).
     So every sentence this package writes for a person — the trial-expired
-    paywall path, "this kind needs a newer app", a write the cloud refused — was
-    reaching agents as one bare line, at exactly the moments the person needed
-    the reason. Our own exceptions carry LOCALLY written text (Anti-pattern 23:
-    never the server's prose), so passing them through is safe; anything else
-    (a bug, a library failure) stays as it is and keeps the SDK's opaque line.
+    paywall path, "this kind needs a newer app", a write the cloud refused, a
+    missing/pre-write-path binding (`ConfigError`, GitHub #180) — was reaching
+    agents as one bare line, at exactly the moments the person needed the reason.
+    Our own exceptions carry LOCALLY written text (Anti-pattern 23: never the
+    server's prose), so passing them through is safe; anything else (a bug, a
+    library failure, a bare `RuntimeError`) stays as it is and keeps the SDK's
+    opaque line.
     """
 
     from vaultbeat_mcp_local.client import VaultbeatCloudError
     from vaultbeat_mcp_local.crypto import VaultbeatCryptoError
     from vaultbeat_mcp_local.service import VaultbeatArgumentRefusedError
 
-    # The third type is an argument refusal whose sentence names what to call
-    # instead (GitHub #92: a mood is no longer a note) — mute, it is no refusal.
-    if not isinstance(error, (VaultbeatCloudError, VaultbeatCryptoError, VaultbeatArgumentRefusedError)):
+    # `VaultbeatArgumentRefusedError` names what to call instead (GitHub #92);
+    # `ConfigError` carries local pairing / re-bind / demo-drift guidance
+    # (GitHub #180) — mute, none of them can be acted on.
+    if not isinstance(
+        error,
+        (VaultbeatCloudError, VaultbeatCryptoError, VaultbeatArgumentRefusedError, ConfigError),
+    ):
         return error
     # Function-local for the reason `run_mcp_server` imports the SDK lazily: a
     # missing SDK must produce a sentence, not a traceback at import time.
@@ -402,8 +409,9 @@ _SLEEP_NIGHT_LEGEND = {
             "`motion_inferred` = guessed from phone motion, runs long; `get_metric` leaves these "
             "nights out of every sleep average, so leave them out of any average you compute here; "
             "`motion_extended` = Watch stopped mid-night (e.g. battery died) and the wake tail was "
-            "estimated from phone motion; `deep_pct` / `rem_pct` are null and `get_metric` leaves it "
-            "out of nightly duration/stage averages; "
+            "estimated from phone motion; `deep_pct`, `rem_pct`, `awake` (`awake_minutes`), "
+            "`wakeups` (`awakenings`), and `longest_bout` (`longest_sleep_bout_minutes`) are null "
+            "and `get_metric` leaves it out of nightly duration/stage/continuity averages; "
             "`no_stages` = total known but no stage breakdown (Apple does not stage a short sleep, "
             "and some sources never do), so stage columns are null; "
             "`short` = a main sleep under 3 h with no stages — a nap or the part of a night the Watch "
@@ -650,12 +658,15 @@ def _annotate_if_empty(result: dict[str, Any], kind: str, rows_key: str) -> dict
         # nothing; telling the reader the account has no data would answer a
         # question the call never asked (Invariant 57).
         return result
+    if "hint" in result:
+        return result
     window_hint = _empty_window_hint(result, kind)
     if window_hint:
         result.setdefault("hint", window_hint)
         return result
 
     since = VaultbeatLocalService.KIND_MIN_APP_RELEASE.get(kind)
+    doctor_cmd = active_cli_command("doctor")
     if since is None:
         # A kind that has existed since 1.2.0, so "your app is too old" cannot be
         # the reason and naming it would send the reader down a dead end. The
@@ -674,7 +685,7 @@ def _annotate_if_empty(result: dict[str, Any], kind: str, rows_key: str) -> dict
             f"(2) Apple Health access for it was never granted — a read denial is "
             f"invisible to the app, so it looks identical to having no data; "
             f"recover via {HEALTH_ACCESS}. (3) it "
-            f"genuinely has not been recorded yet. Run `vaultbeat-apple-health doctor` or "
+            f"genuinely has not been recorded yet. Run `{doctor_cmd}` or "
             f"call the vaultbeat_doctor tool for a full report.",
         )
         return result
@@ -693,7 +704,7 @@ def _annotate_if_empty(result: dict[str, Any], kind: str, rows_key: str) -> dict
         f"is invisible to the app, so this looks the same as having no data, and the "
         f"recovery path is {HEALTH_ACCESS} in the app, which re-presents the "
         f"permission sheet; (5) it genuinely has not been recorded yet. Run "
-        f"`vaultbeat-apple-health doctor` or call the vaultbeat_doctor tool for a full report.",
+        f"`{doctor_cmd}` or call the vaultbeat_doctor tool for a full report.",
     )
     return result
 
@@ -2516,9 +2527,10 @@ def run_mcp_server(
         `unworn` means sleep was never measured that night (not zero sleep),
         `motion_inferred` means phone motion guessed it (leave it out of averages,
         as `get_metric` does), `motion_extended` means the Watch stopped mid-night
-        and the wake tail was estimated from phone motion (`deep_pct` / `rem_pct`
-        are null and `get_metric` leaves it out of nightly duration/stage
-        averages), `daytime` means the day's only sleep was a daytime
+        and the wake tail was estimated from phone motion (`deep_pct`, `rem_pct`,
+        `awake` / `awake_minutes`, `wakeups` / `awakenings`, and `longest_bout` /
+        `longest_sleep_bout_minutes` are null, and `get_metric` leaves it out of
+        nightly duration/stage/continuity averages), `daytime` means the day's only sleep was a daytime
         nap (real, but not a night — out of `get_metric`'s nightly series, still
         a row here), `short` means a main sleep under 3 h with
         no stages — a nap or a partly recorded night, left out of `get_metric`'s
@@ -2760,6 +2772,9 @@ def run_mcp_server(
         else:
             applied_since = since
 
+        prefetched_summaries: dict[str, dict[str, Any] | Exception] = {}
+        resolved_owner = service.person_owner(partner=partner)
+
         async def read(
             *, days_value: int, granularity_value: str, aggregation_value: str, fresh_value: bool
         ) -> dict[str, Any]:
@@ -2769,10 +2784,11 @@ def run_mcp_server(
                     days=days_value,
                     aggregation=aggregation_value,
                     granularity=granularity_value,
-                    owner=service.person_owner(partner=partner),
+                    owner=resolved_owner,
                     fresh=fresh_value,
                     since=applied_since,
                     until=until,
+                    _prefetched_summaries=prefetched_summaries,
                 )
             )
 

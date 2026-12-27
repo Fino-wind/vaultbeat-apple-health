@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -78,7 +80,7 @@ class VaultbeatTrialExpiredError(VaultbeatCloudError):
             f"{MEMBERSHIP}, and pick a Pro plan ($9.99/mo, "
             "$29.99/yr, or $74.99 lifetime). Nothing on your iPhone was deleted - "
             "your health data remains on your iPhone, and end-to-end encrypted "
-            "cloud copies follow the retention policy at https://vaultbeat.app/privacy. "
+            "cloud copies follow the retention policy at https://vaultbeat.app/privacy - "
             "AI access resumes the moment Pro is active."
         )
 
@@ -204,6 +206,13 @@ class VaultbeatUnsupportedMetricError(VaultbeatCloudError):
 
 
 @dataclass(frozen=True)
+class PairingSessionCode:
+    code: str
+    expires_at: str | None = None
+    request_id: str | None = None
+
+
+@dataclass(frozen=True)
 class PollBindingResult:
     status: str
     server_id: str | None = None
@@ -218,6 +227,11 @@ class PollBindingResult:
     # deployment that does not send the field). Purely informational — the
     # entitlement decision is always the server's.
     trial_ends_at: str | None = None
+    # True when the trial clock will start on the AI's first successful health
+    # data read rather than at bind time.
+    trial_pending_first_read: bool = False
+    # Server-supplied trial duration in days (never hardcoded client-side).
+    trial_days: int | None = None
     request_id: str | None = None
 
 
@@ -243,16 +257,20 @@ _METRIC_KIND = re.compile(r"[a-z][a-z0-9]{1,15}(?:_[a-z0-9]{1,15}){0,2}")
 KNOWN_ERROR_CODES = frozenset({
     "auth_backend_unavailable", "blob_kind_conflict", "blob_owner_conflict",
     "blob_upsert_failed", "catalog_query_failed", "ciphertext_too_large",
+    "code_not_found_or_expired",
     "device_lookup_failed", "device_not_owned_by_caller", "due_query_failed",
     "empty_blob_ids", "envelope_query_failed", "envelope_recipient_not_allowed",
     "envelope_recipients_not_coverable", "envelopes_required",
     "fields_and_blob_ids_are_exclusive", "forbidden",
     "health_writeback_lookup_failed", "internal_error",
-    "invalid_blob", "invalid_blob_id", "invalid_body", "invalid_envelope_key",
-    "invalid_envelopes", "invalid_fields", "invalid_invite_code", "invalid_items",
-    "invalid_json", "invalid_metric_type", "invalid_request", "invalid_token",
+    "invalid_blob", "invalid_blob_id", "invalid_body", "invalid_code",
+    "invalid_envelope_key", "invalid_envelopes", "invalid_fields",
+    "invalid_invite_code", "invalid_items", "invalid_json",
+    "invalid_metric_type", "invalid_poll_id", "invalid_public_key",
+    "invalid_request", "invalid_token",
     "method_not_allowed", "missing_blob_fields", "missing_required_recipient",
-    "not_active", "not_found", "owner_mismatch", "payload_too_large", "rate_limited",
+    "not_active", "not_found", "owner_mismatch", "pairing_session_unavailable",
+    "payload_too_large", "poll_id_already_registered", "rate_limited",
     "relationship_conflict", "rpc_failed", "signature_invalid",
     "too_many_blob_ids", "too_many_items", "trial_expired", "unauthorized",
     "unsupported_metric_type", "upsert_failed", "weight_needs_apple_health", "write_conflict",
@@ -273,6 +291,8 @@ _PUBLIC_KEY_BASE64 = re.compile(r"[A-Za-z0-9+/]{20,256}={0,2}")
 #: Anti-pattern 23: version strings from the cloud or App Store Lookup must
 #: match this shape before reaching `vaultbeat_doctor` or an agent's context.
 _APP_VERSION = re.compile(r"[0-9]{1,6}\.[0-9]{1,6}(?:\.[0-9]{1,6})?")
+# Unambiguous 6-character pairing code alphabet (omits 0/O, 1/I).
+_PAIRING_CODE_CHARS = re.compile(r"[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}")
 
 
 def server_token(value: Any, shape: re.Pattern[str]) -> str | None:
@@ -280,6 +300,25 @@ def server_token(value: Any, shape: re.Pattern[str]) -> str | None:
     if not isinstance(value, str) or not shape.fullmatch(value):
         return None
     return value
+
+
+def sanitize_pairing_code(value: Any) -> str | None:
+    """Validate and normalize a 6-character pairing code as `XXX-XXX`, else None."""
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().upper().replace("-", "").replace(" ", "")
+    if not _PAIRING_CODE_CHARS.fullmatch(cleaned):
+        return None
+    return f"{cleaned[:3]}-{cleaned[3:]}"
+
+
+def sanitize_positive_days(value: Any) -> int | None:
+    """Return a bounded positive integer day count from the server, else None."""
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    if 1 <= value <= 3650:
+        return value
+    return None
 
 
 def sanitize_app_version(value: Any) -> str | None:
@@ -388,6 +427,12 @@ class VaultbeatCloudClient:
     # a proxy that does flap. Separating the two is the whole point: tolerate a
     # slow server, fail fast on a broken path.
     CONNECT_TIMEOUT_SECONDS = 10.0
+
+    # Best-effort 6-character pairing code budget. Fast networks finish in
+    # ~0.2-0.3s and 404/4xx degrade immediately, while 10s gives cold TLS and
+    # cross-border/proxied uplinks enough headroom to avoid needlessly dropping
+    # the short code and degrading to the QR-only fallback.
+    DEFAULT_PAIRING_SESSION_TIMEOUT_SECONDS = 10.0
 
     # Transient-failure retry budget. This box's uplink goes through a proxy
     # that intermittently answers large responses with a bare 503 (logged as a
@@ -537,6 +582,8 @@ class VaultbeatCloudClient:
         headers: dict[str, str] | None = None,
         params: dict[str, str] | None = None,
         json: Any | None = None,
+        timeout_override: float | None = None,
+        retry: bool = True,
     ) -> httpx.Response:
         """One HTTP call with transient-failure retries.
 
@@ -567,7 +614,19 @@ class VaultbeatCloudClient:
 
         # A consume-on-read endpoint gets exactly one attempt: replaying it
         # after a lost response destroys state the first attempt consumed.
-        max_attempts = 1 if path in self.NON_IDEMPOTENT_PATHS else 1 + self.MAX_TRANSIENT_RETRIES
+        max_attempts = (
+            1
+            if (not retry or path in self.NON_IDEMPOTENT_PATHS)
+            else 1 + self.MAX_TRANSIENT_RETRIES
+        )
+        req_timeout = (
+            httpx.Timeout(
+                timeout_override,
+                connect=min(self.CONNECT_TIMEOUT_SECONDS, timeout_override),
+            )
+            if timeout_override is not None
+            else None
+        )
 
         last_error: Exception | None = None
         client = self._get_http_client()
@@ -575,12 +634,17 @@ class VaultbeatCloudClient:
             if attempt > 0:
                 await asyncio.sleep(self.RETRY_BACKOFF_SECONDS * attempt)
             try:
+                request_kwargs: dict[str, Any] = {
+                    "headers": headers,
+                    "params": params,
+                    "json": json,
+                }
+                if req_timeout is not None:
+                    request_kwargs["timeout"] = req_timeout
                 response = await client.request(
                     method,
                     f"{self.api_base_url}{path}",
-                    headers=headers,
-                    params=params,
-                    json=json,
+                    **request_kwargs,
                 )
             except transient_exceptions as error:
                 last_error = error
@@ -593,13 +657,56 @@ class VaultbeatCloudClient:
                 # error, the raise below should still be able to name the
                 # 5xx that preceded it rather than reporting only the last
                 # symptom of a mixed sequence.
-                last_error = VaultbeatCloudError(f"HTTP {response.status_code}")
+                last_error = VaultbeatCloudError(
+                    f"HTTP {response.status_code}",
+                    status_code=response.status_code,
+                )
                 continue
             return response
         raise VaultbeatCloudError(
             f"Cloud request failed after {max_attempts} attempt(s): "
             f"{type(last_error).__name__ if last_error else 'transient error'}: {last_error}"
         ) from last_error
+
+    async def create_pairing_session(
+        self,
+        *,
+        poll_id: str,
+        public_key_base64: str,
+        server_name: str,
+        timeout: float = DEFAULT_PAIRING_SESSION_TIMEOUT_SECONDS,
+    ) -> PairingSessionCode | None:
+        """Request a short 6-character pairing code for a pending bind session.
+
+        Bounded to `timeout` (default 10.0 s) with no retries so cold TLS or
+        cross-border/proxied networks still receive the short code while a dead
+        or un-deployed endpoint degrades cleanly without stalling `bind`.
+        """
+        if math.isnan(timeout) or timeout <= 0:
+            return None
+        budget = min(timeout, self.timeout)
+        if math.isnan(budget) or budget <= 0:
+            return None
+        response = await self._request(
+            "POST",
+            "/mcp-pairing-session",
+            json={
+                "pollID": poll_id,
+                "publicKeyBase64": public_key_base64,
+                "serverName": server_name,
+            },
+            timeout_override=budget,
+            retry=False,
+        )
+        payload = self._decode_response(response)
+        code = sanitize_pairing_code(payload.get("code"))
+        if code is None:
+            return None
+        return PairingSessionCode(
+            code=code,
+            expires_at=server_token(payload.get("expiresAt"), _ISO_TIMESTAMP),
+            request_id=server_token(payload.get("request_id"), _REQUEST_ID),
+        )
 
     async def poll_binding(self, poll_id: str) -> PollBindingResult:
         response = await self._request(
@@ -620,6 +727,8 @@ class VaultbeatCloudClient:
             owner_public_key_base64=server_token(payload.get("ownerPublicKeyBase64"), _PUBLIC_KEY_BASE64),
             owner_device_id=server_token(payload.get("ownerDeviceID"), _DEVICE_ID),
             trial_ends_at=server_token(payload.get("trialEndsAt"), _ISO_TIMESTAMP),
+            trial_pending_first_read=payload.get("trialPendingFirstRead") is True,
+            trial_days=sanitize_positive_days(payload.get("trialDays")),
             request_id=server_token(payload.get("request_id"), _REQUEST_ID),
         )
 
@@ -795,19 +904,26 @@ class VaultbeatCloudClient:
         if chunk:
             yield chunk
 
+    #: Concurrent chunk ceiling for `sync_blobs` when a diff spans multiple
+    #: URL-budgeted chunks (e.g. multi-day `basal_energy` catchup). Keeps chunk
+    #: ordering deterministic while avoiding serial multi-RTT stalls.
+    MAX_CONCURRENT_BLOB_CHUNKS = 4
+
     async def sync_blobs(
         self, server_token: str, *, blob_ids: list[str], metric_type: str | None = None
     ) -> list[dict[str, Any]]:
         """Fetch ONLY these blobs, in the same envelope shape as a full sync.
 
         Chunked by `_chunk_blob_ids` so the caller never has to think about URL
-        limits.
+        limits. Multi-chunk fetches overlap up to `MAX_CONCURRENT_BLOB_CHUNKS`
+        at a time while preserving exact chunk order.
         """
 
         if not blob_ids:
             return []
-        collected: list[dict[str, Any]] = []
-        for chunk in self._chunk_blob_ids(blob_ids):
+        chunks = list(self._chunk_blob_ids(blob_ids))
+
+        async def fetch_chunk(chunk: list[str]) -> list[dict[str, Any]]:
             params: dict[str, str] = {"blob_ids": ",".join(chunk)}
             if metric_type:
                 params["metric_type"] = metric_type
@@ -821,7 +937,41 @@ class VaultbeatCloudClient:
             envelopes = payload.get("envelopes", [])
             if not isinstance(envelopes, list):
                 raise VaultbeatCloudError("Cloud response has invalid envelopes shape")
-            collected.extend(row for row in envelopes if isinstance(row, dict))
+            return [row for row in envelopes if isinstance(row, dict)]
+
+        if len(chunks) == 1:
+            return await fetch_chunk(chunks[0])
+
+        import asyncio
+
+        gate = asyncio.Semaphore(self.MAX_CONCURRENT_BLOB_CHUNKS)
+        failed = False
+
+        async def gated(chunk: list[str]) -> list[dict[str, Any]]:
+            nonlocal failed
+            async with gate:
+                if failed:
+                    raise asyncio.CancelledError
+                try:
+                    return await fetch_chunk(chunk)
+                except BaseException:
+                    failed = True
+                    raise
+
+        tasks = [asyncio.create_task(gated(chunk)) for chunk in chunks]
+        try:
+            chunk_results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            for task in tasks:
+                with contextlib.suppress(BaseException):
+                    await task
+            raise
+        collected: list[dict[str, Any]] = []
+        for rows in chunk_results:
+            collected.extend(rows)
         return collected
 
     async def write_strength_blob(
@@ -1042,7 +1192,12 @@ class VaultbeatCloudClient:
             raise first_error
 
     async def report_bind_started(
-        self, setup_code: str, *, os_name: str | None, client_version: str | None
+        self,
+        setup_code: str,
+        *,
+        os_name: str | None,
+        client_version: str | None,
+        timeout: float | None = None,
     ) -> None:
         """Tells the phone that minted `setup_code` that `bind` has started here
         (GitHub #106) — `mcp-bind-started`, anonymous, like the poll.
@@ -1054,8 +1209,18 @@ class VaultbeatCloudClient:
         decoded. The caller bounds the time and swallows every failure: a report
         must never hold up or break the bind it describes.
         """
+        timeout_override: float | None = None
+        retry = True
+        if timeout is not None:
+            if math.isnan(timeout) or timeout <= 0:
+                return
+            budget = min(timeout, self.timeout)
+            if math.isnan(budget) or budget <= 0:
+                return
+            timeout_override = budget
+            retry = False
 
-        await self._request(
+        response = await self._request(
             "POST",
             "/mcp-bind-started",
             # A field left out is stored as null (`clean` in the function's request.ts).
@@ -1064,7 +1229,14 @@ class VaultbeatCloudClient:
                 **({"os": os_name} if os_name else {}),
                 **({"client_version": client_version} if client_version else {}),
             },
+            timeout_override=timeout_override,
+            retry=retry,
         )
+        if response.status_code >= 400:
+            raise VaultbeatCloudError(
+                f"HTTP {response.status_code}",
+                status_code=response.status_code,
+            )
 
     @staticmethod
     def _decode_response(response: httpx.Response) -> dict[str, Any]:

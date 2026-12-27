@@ -213,7 +213,9 @@ def test_every_string_bind_prints_is_pure_ascii() -> None:
         for sub in ast.walk(node):
             if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
                 printed.append((where, sub.value))
-            elif isinstance(sub, ast.Name) and sub.id.startswith("_QR_"):
+            elif isinstance(sub, ast.Name) and (
+                sub.id.startswith("_QR_") or sub.id in {"_PAIRING_CODE_RELAY_WARNING", "UPLOAD_WINDOW_LINE"}
+            ):
                 value = getattr(cli, sub.id, None)
                 if isinstance(value, str):
                     printed.append((f"{where} -> {sub.id}", value))
@@ -222,8 +224,23 @@ def test_every_string_bind_prints_is_pure_ascii() -> None:
     # strings. Walking the whole function body would also collect DOCSTRINGS —
     # the first draft did, and failed on `_tty_hint`'s own docstring, which no
     # user ever sees. A test that flags harmless text teaches people to ignore it.
+    bind_output_fns = {
+        "handle_bind",
+        "_tty_hint",
+        "_format_qr_relay_warning",
+        "_format_deadlines_text",
+        "_print_pairing_banner",
+        "_print_bind_cycle_output",
+        "_print_bind_timeout",
+        "_print_qr",
+        "_print_trial_status",
+        "_print_starter_prompts",
+        "_print_windows_python_mode_notice",
+        "_print_manual_client_guidance",
+        "_handle_post_bind_setup",
+    }
     for node in ast.walk(tree):
-        if not (isinstance(node, ast.FunctionDef) and node.name in {"handle_bind", "_tty_hint"}):
+        if not (isinstance(node, ast.FunctionDef) and node.name in bind_output_fns):
             continue
         for sub in ast.walk(node):
             emits = None

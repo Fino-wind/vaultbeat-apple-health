@@ -17,7 +17,8 @@ import io
 import sys
 from unittest import mock
 
-from vaultbeat_mcp_local.cli import _QR_RELAY_WARNING, _tty_hint
+from vaultbeat_mcp_local.cli import _QR_RELAY_WARNING, _format_qr_relay_warning, _tty_hint
+from vaultbeat_mcp_local.client_setup import cli_uvx_prefix
 
 
 def test_the_warning_addresses_the_agent_not_the_human() -> None:
@@ -72,3 +73,14 @@ def test_tty_stays_quiet() -> None:
     fake.isatty.return_value = True
     with mock.patch.object(sys, "stdout", fake):
         assert _tty_hint() == ""
+
+
+def test_qr_relay_warning_uses_signed_python_command_in_windows_sac_mode() -> None:
+    """In Windows 11 SAC system-Python mode, the agent relay warning must never
+    instruct users to run the unsigned `uvx vaultbeat-apple-health@latest bind`."""
+    win_warning = _format_qr_relay_warning(windows_system_python=True)
+    expected_cmd = f"{cli_uvx_prefix(windows_system_python=True)} bind"
+    assert expected_cmd in win_warning
+    assert "uvx vaultbeat-apple-health@latest bind" not in win_warning
+    assert "do not tell the user the qr code appeared" in win_warning.lower()
+    assert win_warning.isascii()

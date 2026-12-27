@@ -1484,6 +1484,24 @@ def test_an_argument_refusal_reaches_the_agent_with_what_was_wrong(monkeypatch: 
     assert is_error
     assert "exercises must be a non-empty list" in text, text
 
+    # GitHub #183: malformed dates on every write tool surface cleanly instead
+    # of bare 'Error executing tool <name>'.
+    bad_date = "2026/12/23"
+    for tool_name, args in (
+        ("log_strength_entry", {"date": bad_date, "exercises": [{"name": "Squat", "sets": [{"weightKg": 60, "reps": 5}]}]}),
+        ("log_strength_append", {"date": bad_date, "exercises": [{"name": "Bench", "sets": [{"weightKg": 40, "reps": 8}]}]}),
+        ("log_food_entry", {"date": bad_date, "meals": [{"items": [{"food": "banana"}]}]}),
+        ("log_food_append", {"date": bad_date, "meals": [{"items": [{"food": "apple"}]}]}),
+        ("update_food_item", {"date": bad_date, "meal": "lunch", "item": "banana", "kcal": 100}),
+        ("delete_food_item", {"date": bad_date, "meal": "lunch", "item": "banana"}),
+        ("log_weight_entry", {"weight_kg": 70.0, "date": bad_date}),
+        ("log_note", {"text": "note", "date": bad_date}),
+        ("log_note_append", {"text": "line", "date": bad_date}),
+    ):
+        is_error, text = _agent_sees(server, tool_name, args)
+        assert is_error, tool_name
+        assert "date must be 'YYYY-MM-DD'" in text and bad_date in text, (tool_name, text)
+
 
 def test_a_refused_weight_reaches_the_agent_with_what_to_turn_on(monkeypatch: Any, tmp_path: Path) -> None:
     """GitHub #46 + #88: the refusal is useless unless the agent can relay it."""
@@ -1497,6 +1515,106 @@ def test_a_refused_weight_reaches_the_agent_with_what_to_turn_on(monkeypatch: An
     is_error, text = _agent_sees(_real_server(monkeypatch, tmp_path), "log_weight_entry", {"weight_kg": 70.0})
     assert is_error
     assert "Allow AI to update Apple Health" in text and "Nothing was saved" in text
+
+
+def test_config_errors_reach_the_agent_with_rebind_and_pairing_guidance(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    """GitHub #180: ConfigError (missing owner_device_id, unpaired server,
+    VAULTBEAT_DEMO startup drift) must reach agents as ToolError with its local
+    guidance instead of the SDK's bare 'Error executing tool <name>', while a
+    plain RuntimeError stays opaque."""
+    from vaultbeat_mcp_local.crypto import generate_x25519_keypair
+    from vaultbeat_mcp_local.service import VaultbeatLocalService
+    from vaultbeat_mcp_local.store import LocalServerConfig
+
+    # 1. Unpaired server: `get_notes` must surface PAIRING_GUIDANCE.
+    unbound_dir = tmp_path / "unbound"
+    unbound_dir.mkdir()
+    unbound_server = _real_server(monkeypatch, unbound_dir)
+    is_error, text = _agent_sees(unbound_server, "get_notes", {})
+    assert is_error
+    assert "uvx vaultbeat-apple-health@latest bind" in text and "VAULTBEAT_DEMO=1" in text, text
+    assert text != "Error executing tool get_notes", text
+
+    # 2. Bound without owner_device_id: all 17 mutating MCP write tools
+    # (14 service write methods consolidated through `_require_agent_write_config()`)
+    # must surface the re-pair command.
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    priv_b64, pub_b64 = generate_x25519_keypair()
+    _owner_priv, owner_pub_b64 = generate_x25519_keypair()
+    ConfigStore(legacy_dir / "config.json").save(
+        LocalServerConfig(
+            server_name="test-server",
+            api_base_url="https://api.vaultbeat.app/functions/v1",
+            private_key_base64=priv_b64,
+            public_key_base64=pub_b64,
+            server_id="srv-1",
+            server_token="tok-1",
+            owner_user_id="aaaa1111-0000-0000-0000-000000000001",
+            owner_public_key_base64=owner_pub_b64,
+            owner_device_id=None,
+        )
+    )
+    legacy_server = _real_server(monkeypatch, legacy_dir)
+    write_cases = [
+        ("log_symptom", {"symptom_type": "headache", "severity": "mild"}),
+        ("update_symptom", {"entry_id": "symptom-00000000000000000000000000000001", "severity": "moderate"}),
+        ("delete_symptom", {"entry_id": "symptom-00000000000000000000000000000001"}),
+        ("log_food_entry", {"date": "2026-12-23", "meals": [{"items": [{"food": "banana"}]}]}),
+        ("log_food_append", {"date": "2026-12-23", "meals": [{"items": [{"food": "apple"}]}]}),
+        ("log_food_batch", {"entries": [{"date": "2026-12-23", "meals": [{"items": [{"food": "egg"}]}]}]}),
+        ("update_food_item", {"date": "2026-12-23", "meal": "lunch", "item": "banana", "kcal": 100}),
+        ("delete_food_item", {"date": "2026-12-23", "meal": "lunch", "item": "banana"}),
+        (
+            "log_strength_entry",
+            {
+                "date": "2026-12-23",
+                "exercises": [{"name": "Squat", "sets": [{"weightKg": 60, "reps": 5}]}],
+            },
+        ),
+        (
+            "log_strength_append",
+            {
+                "date": "2026-12-23",
+                "exercises": [{"name": "Bench", "sets": [{"weightKg": 40, "reps": 8}]}],
+            },
+        ),
+        ("log_weight_entry", {"weight_kg": 70.0}),
+        ("log_note", {"text": "felt tired after travel"}),
+        ("log_note_append", {"text": "second line"}),
+        ("log_state_of_mind", {"valence": -0.3}),
+        ("delete_state_of_mind", {"entry_id": "state_of_mind-00000000000000000000000000000001"}),
+        ("log_sexual_activity", {"activity_type": "intercourse"}),
+        ("delete_sexual_activity", {"entry_id": "sexual_activity-00000000000000000000000000000001"}),
+    ]
+    for tool_name, args in write_cases:
+        is_error, text = _agent_sees(legacy_server, tool_name, args)
+        assert is_error, tool_name
+        assert "missing owner identity/device" in text, (tool_name, text)
+        assert "uvx vaultbeat-apple-health@latest bind" in text, (tool_name, text)
+
+    # 3. VAULTBEAT_DEMO flipped after startup: refusal reaches the agent intact.
+    drift_dir = tmp_path / "drift"
+    drift_dir.mkdir()
+    monkeypatch.delenv("VAULTBEAT_DEMO", raising=False)
+    drift_server = _real_server(monkeypatch, drift_dir)
+    monkeypatch.setenv("VAULTBEAT_DEMO", "1")
+    is_error, text = _agent_sees(drift_server, "get_notes", {})
+    assert is_error
+    assert "VAULTBEAT_DEMO" in text and "Restart the server" in text, text
+    monkeypatch.delenv("VAULTBEAT_DEMO", raising=False)
+
+    # 4. A bare RuntimeError (not ConfigError) still stays opaque to the agent.
+    async def bare_runtime(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("internal-runtime-secret-must-not-leak")
+
+    monkeypatch.setattr(VaultbeatLocalService, "notes_summary", bare_runtime)
+    is_error, text = _agent_sees(unbound_server, "get_notes", {})
+    assert is_error
+    assert text == "Error executing tool get_notes", text
+    assert "internal-runtime-secret-must-not-leak" not in text
 
 
 # ── Partner sharing for get_workouts, get_intraday, and get_metric (#149) ───

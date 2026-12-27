@@ -64,6 +64,7 @@ _ERROR_CODE = re.compile(r"^[a-z][a-z0-9_]{0,48}$")
 _ERROR_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _CAMEL_BOUNDARY_1 = re.compile(r"(.)([A-Z][a-z]+)")
 _CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
+_VALIDATION_ERROR_RE = re.compile(r"\bvalidation errors? for\b", re.IGNORECASE)
 _QUEUE_MAX = 500
 
 # Per-call mutable slot bridging tool wrappers (including sync tools run via
@@ -75,12 +76,49 @@ _TOOL_ERROR_SLOT: contextvars.ContextVar[dict[str, str] | None] = contextvars.Co
     default=None,
 )
 
-# Known exception subclasses whose constructors omit a `.code` attribute.
+# Known exception subclasses mapped to concise, privacy-safe error codes.
 _EXCEPTION_ERROR_CODES: dict[str, str] = {
     "VaultbeatTrialExpiredError": "trial_expired",
     "VaultbeatBlobOwnerConflictError": "blob_owner_conflict",
     "VaultbeatRecordNotAgentWritableError": "envelope_recipients_not_coverable",
     "VaultbeatUnsupportedMetricError": "unsupported_metric",
+    "VaultbeatWeightNeedsAppleHealthError": "weight_needs_apple_health",
+    "VaultbeatDekMismatchError": "dek_mismatch",
+    "VaultbeatEnvelopeNotForMeError": "envelope_not_for_me",
+    "VaultbeatCryptoError": "crypto_error",
+    "ValidationError": "invalid_arguments",
+    "NoKeyringError": "keyring_unavailable",
+    "KeyringError": "keyring_error",
+    "PasswordSetError": "keyring_error",
+    "PasswordDeleteError": "keyring_error",
+    "InitError": "keyring_error",
+    "ReadTimeout": "read_timeout",
+    "ConnectTimeout": "connect_timeout",
+    "WriteTimeout": "write_timeout",
+    "PoolTimeout": "pool_timeout",
+    "TimeoutException": "timeout",
+    "TimeoutError": "timeout",
+    "ProxyError": "proxy_error",
+    "ConnectError": "connect_error",
+    "ReadError": "network_read_error",
+    "RemoteProtocolError": "protocol_error",
+    "NetworkError": "network_error",
+}
+
+# Cause-class mapping when `VaultbeatCloudError` wraps a transport failure
+# without an HTTP status_code or structured server code.
+_CLOUD_CAUSE_ERROR_CODES: dict[str, str] = {
+    "ProxyError": "cloud_proxy_error",
+    "ConnectError": "cloud_connect_error",
+    "ReadError": "cloud_read_error",
+    "RemoteProtocolError": "cloud_protocol_error",
+    "NetworkError": "cloud_network_error",
+    "ReadTimeout": "cloud_timeout",
+    "ConnectTimeout": "cloud_timeout",
+    "WriteTimeout": "cloud_timeout",
+    "PoolTimeout": "cloud_timeout",
+    "TimeoutException": "cloud_timeout",
+    "TimeoutError": "cloud_timeout",
 }
 
 
@@ -311,7 +349,7 @@ def _camel_to_snake_code(name: str) -> str:
     """Convert a Python exception class name to a safe identifier error_code."""
     step1 = _CAMEL_BOUNDARY_1.sub(r"\1_\2", name)
     snake = _CAMEL_BOUNDARY_2.sub(r"\1_\2", step1).lower()
-    snake = re.sub(r"[^a-z0-9_]+", "_", snake).strip("_")[:49]
+    snake = re.sub(r"[^a-z0-9_]+", "_", snake).strip("_")[:49].rstrip("_")
     return snake if _ERROR_CODE.match(snake) else "unexpected_error"
 
 
@@ -326,12 +364,28 @@ def classify_exception_for_telemetry(error: BaseException) -> dict[str, str]:
 
     code_attr = getattr(error, "code", None)
     status_attr = getattr(error, "status_code", None)
+    cause = getattr(error, "__cause__", None)
+    cause_status = getattr(cause, "status_code", None) if cause is not None else None
+    rpc_error = getattr(error, "error", None)
+    rpc_code = getattr(rpc_error, "code", None) if rpc_error is not None else None
+
     if isinstance(code_attr, str) and _ERROR_CODE.match(code_attr):
         error_code = code_attr
     elif class_name in _EXCEPTION_ERROR_CODES:
         error_code = _EXCEPTION_ERROR_CODES[class_name]
     elif isinstance(status_attr, int) and not isinstance(status_attr, bool) and 100 <= status_attr <= 599:
         error_code = f"http_{status_attr}"
+    elif (
+        class_name == "VaultbeatCloudError"
+        and isinstance(cause_status, int)
+        and not isinstance(cause_status, bool)
+        and 100 <= cause_status <= 599
+    ):
+        error_code = f"http_{cause_status}"
+    elif class_name == "VaultbeatCloudError" and cause is not None and type(cause).__name__ in _CLOUD_CAUSE_ERROR_CODES:
+        error_code = _CLOUD_CAUSE_ERROR_CODES[type(cause).__name__]
+    elif isinstance(rpc_code, int) and not isinstance(rpc_code, bool) and rpc_code == -32602:
+        error_code = "invalid_arguments"
     else:
         error_code = _camel_to_snake_code(class_name)
 
@@ -360,13 +414,17 @@ def _fallback_error_code_from_result(result: Any) -> str:
             text = raw_text
     if text.startswith("Unknown tool:"):
         return "unknown_tool"
-    if "validation error for " in text:
+    if (
+        _VALIDATION_ERROR_RE.search(text)
+        or "Invalid arguments" in text
+        or "Input validation error" in text
+    ):
         return "invalid_arguments"
     return "unexpected_tool_error"
 
 
 def _outcome(result: Any, *, recorded_error: Mapping[str, str] | None = None) -> dict[str, Any]:
-    """ok / error for a tool result, with OUR safe error code when there is one."""
+    """ok / error for a tool result, guaranteeing a safe non-empty `error_code` on failure."""
 
     is_error = getattr(result, "is_error", None)
     structured = getattr(result, "structured_content", None)
@@ -376,10 +434,16 @@ def _outcome(result: Any, *, recorded_error: Mapping[str, str] | None = None) ->
     out: dict[str, Any] = {"ok": not bool(is_error)}
     if isinstance(structured, dict):
         code = structured.get("error")
-        # Only identifier-shaped codes we wrote ourselves; any free text is dropped.
+        # Only identifier-shaped codes we wrote ourselves pass verbatim; any
+        # free-text, uppercase, overlong, or non-string error value still marks
+        # the call failed with a safe constant code so neither PII leaks nor
+        # failures go uncoded.
         if isinstance(code, str) and _ERROR_CODE.match(code):
             out["ok"] = False
             out["error_code"] = code
+        elif code is not None and code is not False and code != "":
+            out["ok"] = False
+            out["error_code"] = "unmapped_tool_error"
         # A write that landed but could not be confirmed (GitHub #84): still
         # `ok` — the agent is told not to retry — yet a failure the person may
         # meet, so it is counted. A bool only; `read_back` also carries what was

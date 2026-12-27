@@ -769,6 +769,56 @@ def test_trial_expired_copy_is_honest_about_iphone_vs_cloud_retention(tmp_path: 
         assert "3-day" not in text.lower() and "30-day" not in text.lower(), text
 
 
+def test_vaultbeat_urls_have_no_trailing_punctuation_glued() -> None:
+    """GitHub #178: Bing indexed https://vaultbeat.app/privacy. (404) because
+    English punctuation sat flush against the URL in MCP prose strings."""
+    import ast
+    import re
+
+    glued_re = re.compile(
+        r"(?:https?://)?vaultbeat\.app(?:/[A-Za-z0-9/._-]*)?[.,;:)\]!?'\"](?=$|[\s.,;:)\]!'\"?])"
+    )
+
+    def _scan_source(source: str, label: str) -> list[str]:
+        tree = ast.parse(source, filename=label)
+        found: list[str] = []
+        joined_children: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.JoinedStr):
+                parts: list[str] = []
+                for val in node.values:
+                    joined_children.add(id(val))
+                    if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                        parts.append(val.value)
+                    else:
+                        parts.append("X")
+                text = "".join(parts)
+                for match in glued_re.finditer(text):
+                    found.append(f"{label}:{node.lineno}: {match.group(0)!r}")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if id(node) in joined_children:
+                    continue
+                for match in glued_re.finditer(node.value):
+                    found.append(f"{label}:{node.lineno}: {match.group(0)!r}")
+        return found
+
+    # Self-test: allow clean asset paths (.txt/.png/.json), catch glued prose
+    # punctuation across plain URLs, bare hostnames, and f-strings.
+    assert _scan_source('a = "https://vaultbeat.app/llms.txt"', "ok") == []
+    assert _scan_source('a = "https://vaultbeat.app/icon.png next"', "ok") == []
+    assert _scan_source('a = "see https://vaultbeat.app/privacy for details"', "ok") == []
+    assert len(_scan_source('a = "at vaultbeat.app/privacy."', "bad")) == 1
+    assert len(_scan_source('a = f"at https://vaultbeat.app/{slug}."', "bad")) == 1
+    assert len(_scan_source('a = "see https://vaultbeat.app)"', "bad")) == 1
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "vaultbeat_mcp_local"
+    hits: list[str] = []
+    for path in sorted(src_root.rglob("*.py")):
+        hits.extend(_scan_source(path.read_text(encoding="utf-8"), path.name))
+    assert not hits, "Trailing punctuation glued to vaultbeat.app URL:\n" + "\n".join(hits)
+
+
 # ── P2 MCP fixes: _owner_unknown_note, "..", limits, rounding, sexual_activity ─
 
 

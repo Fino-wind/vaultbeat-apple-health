@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import secrets
+import sys
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -58,6 +59,20 @@ PAIRING_GUIDANCE = (
     "this MCP server with VAULTBEAT_DEMO=1 in its environment (CLI flag: "
     "--demo) to explore every read tool on synthetic data."
 )
+
+
+def _active_bind_command() -> str:
+    """Return the `bind` command matching the active launch mode (Windows SAC-safe)."""
+    from vaultbeat_mcp_local import client_setup
+
+    return client_setup.active_cli_command("bind", default_prefix="uvx vaultbeat-apple-health@latest")
+
+
+def _pairing_guidance() -> str:
+    bind_cmd = _active_bind_command()
+    if bind_cmd == "uvx vaultbeat-apple-health@latest bind":
+        return PAIRING_GUIDANCE
+    return PAIRING_GUIDANCE.replace("uvx vaultbeat-apple-health@latest bind", bind_cmd)
 # Pre-rename env var, honored as a fallback so existing setups keep working.
 _LEGACY_CONFIG_ENV = "TETHER_MCP_CONFIG"
 
@@ -193,6 +208,22 @@ def identity_file_path(config_path: Path) -> Path:
     return config_path.parent / "identity.key"
 
 
+def _is_windows_no_logon_session(exc: BaseException) -> bool:
+    """True when Windows Credential Manager cannot access a logon session (1312).
+
+    Non-interactive SSH, scheduled task, or Windows Service (Session 0) processes
+    have no interactive logon vault, so `WinVaultKeyring` raises pywintypes.error
+    `(1312, 'CredRead'|'CredWrite', ...)` rather than `NoKeyringError`.
+    """
+    if sys.platform != "win32":
+        return False
+    winerror = getattr(exc, "winerror", None)
+    if winerror == 1312:
+        return True
+    args = getattr(exc, "args", ())
+    return bool(args and args[0] == 1312)
+
+
 def _keyring_unavailable(exc: BaseException) -> bool:
     """True only when the platform has NO usable keyring backend at all.
 
@@ -202,14 +233,23 @@ def _keyring_unavailable(exc: BaseException) -> bool:
     permission failure, and silently downgrading THOSE to a plaintext file on a
     Mac would be a security incident dressed as fault tolerance.
 
+    On Windows specifically, error 1312 (`ERROR_NO_SUCH_LOGON_SESSION`) means
+    this process runs in a non-interactive session with no Credential Manager
+    vault at all (SSH / service / headless task) — equivalent to a headless
+    server with no keyring.
+
     Matched by name rather than by import because the exception moved modules
     across keyring versions and a wrong import path would make every failure
     look downgradeable — the dangerous direction.
     """
-    return type(exc).__name__ == "NoKeyringError"
+    return type(exc).__name__ == "NoKeyringError" or _is_windows_no_logon_session(exc)
 
 
-def _keyring_env_hint() -> str:
+def _is_keyring_locked(exc: BaseException | None) -> bool:
+    return exc is not None and type(exc).__name__ == "KeyringLocked"
+
+
+def _keyring_env_hint(exc: BaseException | None = None) -> str:
     """What an AGENT should do about a missing keyring, in words it can act on.
 
     keyring's own message is "No recommended backend was available. Install a
@@ -223,6 +263,32 @@ def _keyring_env_hint() -> str:
     recover it, because the reader is usually a program that cannot inspect its
     own launch environment.
     """
+    if sys.platform == "win32":
+        return (
+            "\n\nIF YOU ARE AN AI AGENT ON WINDOWS: this is usually NOT a missing package.\n"
+            "Windows Credential Manager requires an interactive desktop logon session.\n"
+            "Processes started over SSH, as a Windows Service, or in a non-interactive\n"
+            "background session receive error 1312 (ERROR_NO_SUCH_LOGON_SESSION).\n"
+            "Run `bind` / `serve` from the user's interactive Windows desktop terminal\n"
+            "(PowerShell or Windows Terminal), or let first-time `bind` fall back to\n"
+            "a restricted identity.key file when no Credential Manager vault exists.\n"
+            f"({PRIVATE_KEY_ENV} also works if you already hold the key from a vault or KMS.)"
+        )
+    if _is_keyring_locked(exc):
+        return (
+            "\n\nIF YOU ARE AN AI AGENT ON LINUX: your desktop keyring IS reachable,\n"
+            "but it is currently LOCKED (common over SSH when gnome-keyring has not\n"
+            "been unlocked for this login session). Vaultbeat refuses to silently\n"
+            "downgrade a locked keyring to a plaintext file because an existing key\n"
+            "may already live inside it.\n"
+            "  - Already paired on this machine: unlock your SecretService/gnome-keyring\n"
+            "    collection first (e.g. log in on the desktop or unlock via\n"
+            "    `gnome-keyring-daemon --unlock`), then re-run this command.\n"
+            "  - Brand-new headless setup with no key yet: run with an empty D-Bus\n"
+            "    address to store the key in a 0600 identity.key file instead:\n"
+            "        DBUS_SESSION_BUS_ADDRESS= uvx vaultbeat-apple-health@latest bind\n"
+            f"  - Do NOT delete config.json. ({PRIVATE_KEY_ENV} also works if you hold the key.)"
+        )
     return (
         "\n\nIF YOU ARE AN AI AGENT: this is usually NOT a missing package.\n"
         "The most common cause on Linux is that this process was started without\n"
@@ -243,6 +309,18 @@ def _keyring_env_hint() -> str:
     )
 
 
+def _keyring_error_detail(exc: BaseException) -> str:
+    """Safe, sanitized keyring error summary (class name + integer OS code only)."""
+    winerror = getattr(exc, "winerror", None)
+    if winerror is None:
+        args = getattr(exc, "args", ())
+        if args and isinstance(args[0], int) and not isinstance(args[0], bool):
+            winerror = args[0]
+    if winerror is not None:
+        return f"{type(exc).__name__}, winerror={winerror}"
+    return type(exc).__name__
+
+
 def _key_lookup_diagnosis(config_path: Path) -> str:
     """Report what was actually found in each of the three key locations.
 
@@ -258,6 +336,7 @@ def _key_lookup_diagnosis(config_path: Path) -> str:
     """
     lines: list[str] = []
     keyring_is_a_dead_end = False
+    keyring_exc: BaseException | None = None
 
     injected = (os.getenv(PRIVATE_KEY_ENV) or "").strip()
     lines.append(
@@ -276,20 +355,28 @@ def _key_lookup_diagnosis(config_path: Path) -> str:
             lines.append(f"  system keyring [{backend}]: no entry for this config path")
             keyring_is_a_dead_end = True
     except Exception as exc:  # noqa: BLE001 - report the unreachable backend and move on
-        lines.append(f"  system keyring [{backend}]: unreachable ({type(exc).__name__})")
+        lines.append(f"  system keyring [{backend}]: unreachable ({_keyring_error_detail(exc)})")
         keyring_is_a_dead_end = True
+        keyring_exc = exc
 
     try:
         identity_path = identity_file_path(config_path)
-        lines.append(
-            f"  {identity_path}: {'present' if identity_path.is_file() else 'not found'}"
-        )
+        if not identity_path.is_file():
+            identity_status = "not found"
+        else:
+            try:
+                raw_key = identity_path.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeDecodeError) as read_exc:
+                identity_status = f"present, unreadable ({type(read_exc).__name__})"
+            else:
+                identity_status = "present" if raw_key else "present, empty"
+        lines.append(f"  {identity_path}: {identity_status}")
     except Exception as exc:  # noqa: BLE001 - a diagnosis must not raise its own error
         lines.append(f"  identity.key: could not be checked ({type(exc).__name__})")
 
     report = "The private key was looked for in all three of its locations:\n" + "\n".join(lines)
     if keyring_is_a_dead_end:
-        report += _keyring_env_hint()
+        report += _keyring_env_hint(keyring_exc)
     return report
 
 
@@ -331,13 +418,14 @@ def _keychain_store(config_path: Path, private_key_base64: str) -> None:
         )
     except Exception as exc:
         if not _keyring_unavailable(exc):
+            detail = _keyring_error_detail(exc)
             logger.error(
-                "Keychain write failed for service=%r username=%r: %s: %s",
-                _KEYCHAIN_SERVICE, username, type(exc).__name__, exc,
+                "Keychain write failed for service=%r username=%r: %s",
+                _KEYCHAIN_SERVICE, username, detail,
             )
             raise ConfigError(
-                f"Failed to store private key in Keychain ({type(exc).__name__}): {exc}"
-                f"{_keyring_env_hint()}"
+                f"Failed to store private key in Keychain ({detail})."
+                f"{_keyring_env_hint(exc)}"
             ) from exc
 
     path = identity_file_path(config_path)
@@ -349,37 +437,91 @@ def _keychain_store(config_path: Path, private_key_base64: str) -> None:
     write_secret_file(path, private_key_base64 + "\n", harden_parent=True)
 
 
-def _keychain_load(config_path: Path) -> str | None:
-    """Read the private key: environment → system keyring → 0600 file.
+def _read_identity_file(config_path: Path) -> str | None:
+    path = identity_file_path(config_path)
+    if not path.is_file():
+        return None
+    return path.read_text(encoding="utf-8").strip() or None
+
+
+def _keychain_load_with_source(config_path: Path) -> tuple[str | None, str | None]:
+    """Read the private key and its source layer: environment -> system keyring -> 0600 file.
 
     The env var wins so an operator can hand the key in from systemd-creds, a
-    vault, or a KMS without us knowing or caring where it came from — the one
+    vault, or a KMS without us knowing or caring where it came from - the one
     escape hatch for people who will not accept a key on disk.
+
+    When the OS keyring raises a non-unavailable error (for example
+    `KeyringLocked` on Linux over SSH after the user followed the headless
+    `DBUS_SESSION_BUS_ADDRESS= ... bind` recovery command), an already-existing
+    non-empty `identity.key` beside `config.json` is still returned rather than
+    blocking reads behind a locked desktop keyring. Writes (`_keychain_store`)
+    remain strictly fail-closed on locked keyrings, and `ConfigStore.load()`
+    still cryptographically verifies `public_key_from_private(priv)` against
+    `config.json`'s `public_key_base64`.
     """
     injected = os.getenv(PRIVATE_KEY_ENV, "").strip()
     if injected:
-        return injected
+        return injected, PRIVATE_KEY_ENV
 
     username = _keychain_username(config_path)
     try:
         stored = keyring.get_password(_KEYCHAIN_SERVICE, username)
         if stored:
-            return stored
+            return stored, "the Keychain"
     except Exception as exc:
         if not _keyring_unavailable(exc):
+            identity_path = identity_file_path(config_path)
+            file_status_note: str | None = None
+            file_key: str | None = None
+            try:
+                if identity_path.is_file():
+                    file_key = identity_path.read_text(encoding="utf-8").strip() or None
+                    if file_key is None:
+                        file_status_note = (
+                            f" Existing identity file at {identity_path} is present, empty."
+                        )
+            except (OSError, UnicodeDecodeError) as file_exc:
+                file_key = None
+                file_status_note = (
+                    f" Existing identity file at {identity_path} "
+                    f"could not be read ({type(file_exc).__name__})."
+                )
+            if file_key:
+                logger.debug(
+                    "Keychain read failed (%s); using existing identity file at %s",
+                    _keyring_error_detail(exc),
+                    identity_path,
+                )
+                return file_key, f"identity file {identity_path}"
+            detail = _keyring_error_detail(exc)
             logger.error(
-                "Keychain read failed for service=%r username=%r: %s: %s",
-                _KEYCHAIN_SERVICE, username, type(exc).__name__, exc,
+                "Keychain read failed for service=%r username=%r: %s",
+                _KEYCHAIN_SERVICE, username, detail,
             )
             raise ConfigError(
-                f"Failed to read private key from Keychain ({type(exc).__name__}): {exc}"
-                f"{_keyring_env_hint()}"
+                f"Failed to read private key from Keychain ({detail})."
+                f"{file_status_note or ''}"
+                f"{_keyring_env_hint(exc)}"
             ) from exc
 
-    path = identity_file_path(config_path)
-    if path.is_file():
-        return path.read_text(encoding="utf-8").strip() or None
-    return None
+    try:
+        file_key = _read_identity_file(config_path)
+    except (OSError, UnicodeDecodeError) as file_exc:
+        raise ConfigError(
+            f"Failed to read identity file at {identity_file_path(config_path)} "
+            f"({type(file_exc).__name__}).\n"
+            f"{_key_lookup_diagnosis(config_path)}"
+        ) from file_exc
+    if file_key:
+        return file_key, f"identity file {identity_file_path(config_path)}"
+    return None, None
+
+
+def _keychain_load(config_path: Path) -> str | None:
+    """Read the private key: environment -> system keyring -> 0600 file."""
+    key, _ = _keychain_load_with_source(config_path)
+    return key
 
 
 def default_config_path() -> Path:
@@ -464,7 +606,7 @@ class ConfigStore:
                 "for is the one worth keeping.\n\n"
                 "To keep the private key currently in use and pair again:\n"
                 f'  1. delete the "public_key_base64" line from {self.path}\n'
-                "  2. run: uvx vaultbeat-apple-health bind\n"
+                f"  2. run: {_active_bind_command()}\n"
                 "The public key is re-derived from the private key whenever the "
                 "stored one is absent, so this clears the conflict without "
                 "touching any key material.\n"
@@ -566,17 +708,25 @@ class ConfigStore:
         # ⚠️ This is deliberately keyed on the config PATH (`_keychain_username`
         # embeds it), so a `--config` pointing somewhere new still gets a fresh
         # identity. Only the path that owned the key can reclaim it.
-        recovered_private_key = _keychain_load(self.path)
+        recovered_private_key, recovered_source = _keychain_load_with_source(self.path)
         if recovered_private_key:
             logger.warning(
-                "Config %s is missing but its private key is still in the Keychain - "
+                "Config %s is missing but its private key is still available from %s - "
                 "recovering the existing identity instead of generating a new one. "
                 "Minting a new keypair here would permanently orphan every envelope "
                 "already sealed to the old public key.",
                 self.path,
+                recovered_source or "existing key storage",
             )
             private_key_base64 = recovered_private_key
-            public_key_base64 = public_key_from_private(recovered_private_key)
+            try:
+                public_key_base64 = public_key_from_private(recovered_private_key)
+            except Exception as error:
+                raise ConfigError(
+                    f"The private key for {self.path} is present but unusable "
+                    f"({type(error).__name__}). It may be truncated or corrupted.\n"
+                    f"{_key_lookup_diagnosis(self.path)}"
+                ) from error
         else:
             private_key_base64, public_key_base64 = generate_x25519_keypair()
         now = now_iso()
@@ -616,10 +766,10 @@ class ConfigStore:
         current = self.load()
         if not current:
             raise ConfigError(
-                f"This Vaultbeat MCP server is not paired with anyone's data yet. {PAIRING_GUIDANCE}"
+                f"This Vaultbeat MCP server is not paired with anyone's data yet. {_pairing_guidance()}"
             )
         if not current.is_bound:
             raise ConfigError(
-                f"This Vaultbeat MCP server has keys but no iPhone has authorized it yet. {PAIRING_GUIDANCE}"
+                f"This Vaultbeat MCP server has keys but no iPhone has authorized it yet. {_pairing_guidance()}"
             )
         return current

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from vaultbeat_mcp_local.analysis import daily_series, excluded_days, lookup
 from vaultbeat_mcp_local.mcp_server import _sleep_nights_table
 from vaultbeat_mcp_local.service import (
@@ -78,10 +82,16 @@ def test_motion_extended_night_is_flagged_and_excluded_from_averages() -> None:
     assert ext["asleep_minutes"] == 564
     assert ext["deep_percent"] is None, "estimated tail must not dilute measured deep %"
     assert ext["rem_percent"] is None, "estimated tail must not dilute measured REM %"
+    assert ext["awake_minutes"] is None, "unmonitored phone tail cannot prove whole-night awake minutes"
+    assert ext["awakenings"] is None, "unmonitored phone tail cannot prove whole-night awakenings"
+    assert ext["longest_sleep_bout_minutes"] is None, "unmonitored phone tail must not extend unbroken bout"
 
     clean = rows_by_date["2026-10-21"]
     assert clean["motion_extended"] is False
     assert clean["deep_percent"] == 20.0
+    assert clean["awake_minutes"] == 0
+    assert clean["awakenings"] == 1
+    assert clean["longest_sleep_bout_minutes"] == 180
 
     table = _sleep_nights_table(summary, since="2026-10-20")
     flag_col = table["columns"].index("flag")
@@ -98,3 +108,30 @@ def test_motion_extended_night_is_flagged_and_excluded_from_averages() -> None:
         assert list(points.keys()) == ["2026-10-21"]
         excluded = {e["day"]: e["reason"] for e in excluded_days(summary, spec)}
         assert excluded.get("2026-10-20") == "motion_extended"
+
+
+def test_motion_extended_docs_and_prompt_document_null_continuity_fields(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """M1 regression (#184): legend, `get_sleep_nights` docstring, and `sleep_review`
+    prompt all document that `awake_minutes`, `awakenings`, and
+    `longest_sleep_bout_minutes` are null on `motion_extended` nights."""
+    from test_mcp_server import _capture_tools
+
+    from vaultbeat_mcp_local.mcp_server import _SLEEP_NIGHT_LEGEND, run_mcp_server
+    from vaultbeat_mcp_local.prompts import PROMPTS
+    from vaultbeat_mcp_local.store import ConfigStore
+
+    legend_flag = _SLEEP_NIGHT_LEGEND["flag"]
+    for token in ("awake_minutes", "awakenings", "longest_sleep_bout_minutes"):
+        assert token in legend_flag
+
+    tools = _capture_tools(monkeypatch)
+    run_mcp_server(ConfigStore(tmp_path / "config.json"), transport="stdio")
+    doc = tools["get_sleep_nights"].__doc__ or ""
+    for token in ("awake_minutes", "awakenings", "longest_sleep_bout_minutes"):
+        assert token in doc
+
+    sleep_prompt = next(p for p in PROMPTS if p.name == "sleep_review")
+    for token in ("awake_minutes", "awakenings", "longest_sleep_bout_minutes"):
+        assert token in sleep_prompt.template
