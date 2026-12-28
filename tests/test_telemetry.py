@@ -403,3 +403,138 @@ def test_doctor_reports_state_only_not_the_off_switch(tmp_path: Any, monkeypatch
     report = asyncio.run(go()).structured_content
     assert report["telemetry"] == {"enabled": False}
     assert "VAULTBEAT_TELEMETRY" not in json.dumps(report)
+
+
+def test_config_error_wrapping_keyring_cause_classifies_as_keyring_error() -> None:
+    from vaultbeat_mcp_local.store import ConfigError
+    from vaultbeat_mcp_local.telemetry import classify_exception_for_telemetry
+
+    class PasswordSetError(RuntimeError):
+        pass
+
+    err = ConfigError(f"Failed to store private key at private-store/{SECRET}")
+    err.__cause__ = PasswordSetError(f"Keychain denied {SECRET}")
+    classified = classify_exception_for_telemetry(err)
+    assert classified == {"error_code": "keyring_error", "error_type": "PasswordSetError"}
+    assert SECRET not in json.dumps(classified)
+
+
+def test_emit_bind_cli_event_is_personless_whitelisted_and_honors_opt_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vaultbeat_mcp_local.store import ConfigError
+    from vaultbeat_mcp_local.telemetry import ANONYMOUS_BIND_DISTINCT_ID, emit_bind_cli_event
+
+    class PasswordSetError(RuntimeError):
+        pass
+
+    sent: list[dict[str, Any]] = []
+    # Default under pytest must stay disabled
+    assert emit_bind_cli_event("failed", post=sent.extend) is False
+    assert sent == []
+
+    monkeypatch.setattr(telemetry_module, "telemetry_disabled_reason", lambda *, demo: "demo mode" if demo else None)
+    assert emit_bind_cli_event("failed", demo=True, post=sent.extend) is False
+    assert emit_bind_cli_event("invalid_stage", post=sent.extend) is False
+    assert sent == []
+
+    err = ConfigError(f"Keychain path private-store/{SECRET}")
+    err.__cause__ = PasswordSetError(SECRET)
+    ok = emit_bind_cli_event(
+        "failed",
+        is_tty=False,
+        has_timeout_flag=True,
+        no_browser=True,
+        no_setup=True,
+        has_pairing_code=False,
+        failure_phase="start_binding",
+        duration_ms=420.0,
+        error=err,
+        wait_timeout_sec=1.0,
+        post=sent.extend,
+    )
+    assert ok is True
+    assert len(sent) == 1
+    ev = sent[0]
+    assert ev["event"] == "mcp_bind_cli_event"
+    assert ev["distinct_id"] == ANONYMOUS_BIND_DISTINCT_ID
+    props = ev["properties"]
+    assert props["$process_person_profile"] is False
+    assert props["$geoip_disable"] is True
+    assert props["stage"] == "failed"
+    assert props["is_tty"] is False
+    assert props["failure_phase"] == "start_binding"
+    assert props["error_code"] == "keyring_error"
+    assert props["error_type"] == "PasswordSetError"
+    assert props["duration_bucket"] == "200-1000ms"
+    assert SECRET not in json.dumps(ev)
+
+    # Transport error in post callback must be swallowed cleanly
+    def explode(_batch: list[dict[str, Any]]) -> None:
+        raise RuntimeError("offline")
+
+    assert emit_bind_cli_event("failed", is_tty=False, wait_timeout_sec=1.0, post=explode) is False
+
+    # Slow/hung PostHog endpoint must never block non-terminal stages or exceed bounded join timeout
+    import time as _time
+
+    def hang(_batch: list[dict[str, Any]]) -> None:
+        _time.sleep(2.0)
+
+    t0 = _time.monotonic()
+    assert emit_bind_cli_event("code_printed", is_tty=False, wait_timeout_sec=0.0, post=hang) is True
+    assert (_time.monotonic() - t0) < 0.2
+
+    t1 = _time.monotonic()
+    assert emit_bind_cli_event("failed", is_tty=False, wait_timeout_sec=0.15, post=hang) is False
+    assert (_time.monotonic() - t1) < 0.45
+
+
+def test_handle_bind_emits_failed_telemetry_on_keychain_error_and_reraises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    from vaultbeat_mcp_local import cli
+    from vaultbeat_mcp_local.store import ConfigError
+
+    class PasswordSetError(RuntimeError):
+        pass
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_emit(stage: str, **kwargs: Any) -> bool:
+        captured.append((stage, kwargs))
+        return True
+
+    def failing_start(*_a: Any, **_kw: Any) -> Any:
+        exc = ConfigError(f"Failed to store key {SECRET}")
+        exc.__cause__ = PasswordSetError(SECRET)
+        raise exc
+
+    monkeypatch.setattr(cli, "emit_bind_cli_event", fake_emit)
+    monkeypatch.setattr(cli, "_start_binding", failing_start)
+    args = argparse.Namespace(
+        config=None,
+        server_name="Local AI Server",
+        api_base_url="https://api.vaultbeat.app/functions/v1",
+        setup_code=None,
+        timeout=15,
+        no_browser=True,
+        no_qr=False,
+        no_setup=True,
+        demo=False,
+        windows_system_python=False,
+        standard_uvx=False,
+    )
+    with pytest.raises(ConfigError):
+        cli.handle_bind(args)
+
+    assert len(captured) == 1
+    stage, kw = captured[0]
+    assert stage == "failed"
+    assert kw["failure_phase"] == "start_binding"
+    assert kw["has_timeout_flag"] is True
+    assert kw["no_browser"] is True
+    assert kw["no_setup"] is True
+    assert isinstance(kw["error"], ConfigError)

@@ -33,10 +33,11 @@ from vaultbeat_mcp_local.client_setup import (
     resolve_windows_system_python,
     windows_system_python_override,
 )
-from vaultbeat_mcp_local.demo import DEMO_ENV
+from vaultbeat_mcp_local.demo import DEMO_ENV, demo_enabled
 from vaultbeat_mcp_local.pairing_page import open_pairing_page_session, update_pairing_page
 from vaultbeat_mcp_local.service import VaultbeatLocalService
 from vaultbeat_mcp_local.store import DEFAULT_API_BASE_URL, ConfigStore
+from vaultbeat_mcp_local.telemetry import emit_bind_cli_event
 
 
 def _store(args: argparse.Namespace) -> ConfigStore:
@@ -534,13 +535,23 @@ def _format_deadlines_text(
     prefix = cli_uvx_prefix(windows_system_python=windows_system_python)
     rotate_note = " Codes and QR auto-rotate every 10 minutes while waiting." if auto_rotate else ""
     if pairing_code and code_expires_at is not None:
+        if wait_expires_at < code_expires_at:
+            return (
+                f"IMPORTANT - tell the user the code expiry time: "
+                f"6-character code {pairing_code} expires at {_format_local_clock(code_expires_at)} "
+                f"({code_expires_at.isoformat().replace('+00:00', 'Z')}). "
+                f"This command stops polling at {_format_local_clock(wait_expires_at)} "
+                f"(--timeout {timeout_sec}s), while code {pairing_code} stays valid on the server until expiry. "
+                f"Do not re-run `{prefix} bind` while the code is still valid; after the user approves on iPhone, "
+                f"run `{prefix} poll` to finish pickup (re-run `{prefix} bind` only after the code expires)."
+            )
         return (
             f"IMPORTANT - tell the user BOTH deadlines: "
             f"(1) 6-character code {pairing_code} expires at {_format_local_clock(code_expires_at)} "
             f"({code_expires_at.isoformat().replace('+00:00', 'Z')}); "
             f"(2) this command stops waiting at {_format_local_clock(wait_expires_at)} "
             f"(--timeout {timeout_sec}s, {wait_expires_at.isoformat().replace('+00:00', 'Z')})."
-            f"{rotate_note} Re-run `{prefix} bind` if the wait window ends."
+            f"{rotate_note} Run `{prefix} poll` if approved before exit, or re-run `{prefix} bind` after expiry."
         )
     if pairing_code:
         return (
@@ -571,10 +582,11 @@ def _print_pairing_banner(
             f"(UTC {code_expires_at.strftime('%H:%M:%S')})"
         )
     if wait_expires_at is not None:
-        lines.append(
-            f"Wait until:    {_format_local_clock(wait_expires_at)} "
-            "(re-run bind if the wait window ends)"
-        )
+        if code_expires_at is not None and wait_expires_at < code_expires_at:
+            wait_note = "(code stays valid; run poll after iPhone approval)"
+        else:
+            wait_note = "(re-run bind if expired)"
+        lines.append(f"Wait until:    {_format_local_clock(wait_expires_at)} {wait_note}")
     width = max(len(line) for line in lines) + 4
     border = "+" + "-" * width + "+"
     print(border)
@@ -897,6 +909,25 @@ def _print_bind_timeout(
     windows_system_python: bool = False,
 ) -> None:
     prefix = cli_uvx_prefix(windows_system_python=windows_system_python)
+    remaining = (
+        (code_expires_at - datetime.now(UTC)).total_seconds()
+        if pairing_code and code_expires_at is not None
+        else None
+    )
+    if pairing_code and code_expires_at is not None and remaining is not None and remaining > 0:
+        print(
+            f"Wait window ended (--timeout reached), while pairing code {pairing_code} stays active until "
+            f"{_format_local_clock(code_expires_at)} ({_format_mmss(remaining)} left)."
+        )
+        print()
+        print("Next step (do not re-run `bind` while this code is still valid):")
+        print(f"  1. In Vaultbeat on iPhone: {CONNECT_SERVER} -> enter {pairing_code}.")
+        print(f"     ({BIND_APP_STORE_URL})")
+        print("  2. Once approved on iPhone, finish pickup without minting a new code:")
+        print(f"       {prefix} poll")
+        print(f"  3. Only if code {pairing_code} expires before approval, run `{prefix} bind` for a fresh code.")
+        return
+
     print("Binding timed out before approval arrived (--timeout reached).")
     print()
     print("What the phone side needs:")
@@ -909,14 +940,7 @@ def _print_bind_timeout(
     print(f"       {prefix} bind")
     print()
     if pairing_code and code_expires_at is not None:
-        remaining = (code_expires_at - datetime.now(UTC)).total_seconds()
-        if remaining > 0:
-            print(
-                f"Note: code {pairing_code} expires at {_format_local_clock(code_expires_at)} "
-                f"({_format_mmss(remaining)} left)."
-            )
-        else:
-            print(f"Note: code {pairing_code} expired at {_format_local_clock(code_expires_at)}.")
+        print(f"Note: code {pairing_code} expired at {_format_local_clock(code_expires_at)}.")
     print(f"If you already tapped Approve on iPhone right before exit, `{prefix} poll` can still finish pickup.")
 
 
@@ -1634,10 +1658,94 @@ def _refresh_open_pairing_page(
         print("[warn] Could not refresh browser pairing page; use the fresh code or QR printed below.")
 
 
+def _emit_bind_stage(
+    stage: str,
+    args: argparse.Namespace,
+    started_mono: float,
+    *,
+    win_sys_py: bool,
+    has_pairing_code: bool | None = None,
+    failure_phase: str | None = None,
+    error: BaseException | None = None,
+    wait_timeout_sec: float = 0.0,
+) -> None:
+    emit_bind_cli_event(
+        stage,
+        demo=bool(getattr(args, "demo", False)) or demo_enabled(),
+        has_timeout_flag=getattr(args, "timeout", None) is not None,
+        no_browser=bool(getattr(args, "no_browser", False)),
+        no_setup=bool(getattr(args, "no_setup", False)),
+        has_pairing_code=has_pairing_code,
+        windows_system_python=win_sys_py,
+        failure_phase=failure_phase,
+        duration_ms=(_monotonic() - started_mono) * 1000.0,
+        error=error,
+        wait_timeout_sec=wait_timeout_sec,
+    )
+
+
 @_scoped_windows_python_mode
 def handle_bind(args: argparse.Namespace) -> int:
+    started_mono = _monotonic()
+    win_sys_py = False
+    phase_ref = ["startup"]
+    code_ref: list[bool | None] = [None]
+    try:
+        win_sys_py, win_sys_reason, win_sac_state = _resolve_windows_python_mode(args)
+        rc = _handle_bind_impl(
+            args,
+            started_mono=started_mono,
+            win_sys_py=win_sys_py,
+            win_sys_reason=win_sys_reason,
+            win_sac_state=win_sac_state,
+            phase_ref=phase_ref,
+            code_ref=code_ref,
+        )
+        if rc == 2:
+            _emit_bind_stage(
+                "timeout",
+                args,
+                started_mono,
+                win_sys_py=win_sys_py,
+                has_pairing_code=code_ref[0],
+                wait_timeout_sec=0.8,
+            )
+        return rc
+    except KeyboardInterrupt:
+        _emit_bind_stage(
+            "cancelled",
+            args,
+            started_mono,
+            win_sys_py=win_sys_py,
+            has_pairing_code=code_ref[0],
+            wait_timeout_sec=0.15,
+        )
+        raise
+    except Exception as exc:
+        _emit_bind_stage(
+            "failed",
+            args,
+            started_mono,
+            win_sys_py=win_sys_py,
+            has_pairing_code=code_ref[0],
+            failure_phase=phase_ref[0],
+            error=exc,
+            wait_timeout_sec=0.8,
+        )
+        raise
+
+
+def _handle_bind_impl(
+    args: argparse.Namespace,
+    *,
+    started_mono: float,
+    win_sys_py: bool,
+    win_sys_reason: WindowsPythonPreferenceReason,
+    win_sac_state: WindowsSacState | None,
+    phase_ref: list[str],
+    code_ref: list[bool | None],
+) -> int:
     service = _service(args)
-    win_sys_py, win_sys_reason, win_sac_state = _resolve_windows_python_mode(args)
     raw_timeout = getattr(args, "timeout", None)
     timeout_sec: int | None = int(raw_timeout) if raw_timeout is not None else None
     if timeout_sec is not None and timeout_sec <= 0:
@@ -1647,9 +1755,11 @@ def handle_bind(args: argparse.Namespace) -> int:
     wait_expires_dt = datetime.now(UTC) + timedelta(seconds=timeout_sec) if timeout_sec is not None else None
     wait_expires_iso = wait_expires_dt.isoformat().replace("+00:00", "Z") if wait_expires_dt is not None else None
 
+    phase_ref[0] = "start_binding"
     session, pairing_code, raw_code_expires_at = _start_binding(
         service, args, report_setup_code=True, hard_deadline=hard_deadline
     )
+    code_ref[0] = bool(pairing_code)
     cycle_sec, effective_expires_dt, effective_expires_iso = _resolve_cycle_window(_parse_iso_utc(raw_code_expires_at))
     server_name = str(
         getattr(getattr(session, "config", None), "server_name", None)
@@ -1691,6 +1801,9 @@ def handle_bind(args: argparse.Namespace) -> int:
                 rotation_index=rotation_index,
                 windows_system_python=win_sys_py,
             )
+            if rotation_index == 0:
+                _emit_bind_stage("code_printed", args, started_mono, win_sys_py=win_sys_py, has_pairing_code=bool(pairing_code))
+            phase_ref[0] = "poll"
             if hard_deadline is not None:
                 poll_remaining = hard_deadline - _monotonic()
                 if poll_remaining <= 0:
@@ -1748,9 +1861,11 @@ def handle_bind(args: argparse.Namespace) -> int:
             else:
                 consecutive_expired = 0
             rotation_index += 1
+            phase_ref[0] = "start_binding"
             session, pairing_code, raw_code_expires_at = _start_binding(
                 service, args, report_setup_code=False, hard_deadline=hard_deadline
             )
+            code_ref[0] = bool(pairing_code)
             cycle_sec, effective_expires_dt, effective_expires_iso = _resolve_cycle_window(_parse_iso_utc(raw_code_expires_at))
             next_remaining = (hard_deadline - _monotonic()) if hard_deadline is not None else None
             if next_remaining is not None and next_remaining <= 0:
@@ -1767,6 +1882,15 @@ def handle_bind(args: argparse.Namespace) -> int:
             )
 
     print(f"[3/3] Bound local MCP server: {result.server_id}")
+    _emit_bind_stage(
+        "bound",
+        args,
+        started_mono,
+        win_sys_py=win_sys_py,
+        has_pairing_code=code_ref[0],
+        wait_timeout_sec=0.8,
+    )
+    phase_ref[0] = "post_bind"
     _handle_post_bind_setup(
         args,
         windows_mode=(win_sys_py, win_sys_reason, win_sac_state),
@@ -1884,7 +2008,7 @@ def handle_setup(args: argparse.Namespace) -> int:
     ids = " ".join(f"--client {c.client_id}" for c in targets)
     prefix = cli_uvx_prefix(windows_system_python=windows_system_python)
     print(f"To apply automatically, run:\n  {prefix} setup {ids} --yes")
-    return 0
+    return 2
 
 
 def handle_poll(args: argparse.Namespace) -> int:

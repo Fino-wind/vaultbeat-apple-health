@@ -910,7 +910,9 @@ def test_bind_timeout_distinguishes_pairing_code_ttl_from_qr(
     out = capsys.readouterr().out
 
     assert exit_code == 2
-    assert "Binding timed out before approval arrived" in out
+    assert "Wait window ended (--timeout reached), while pairing code K8M-4P2 stays active" in out
+    assert "Do not re-run `uvx vaultbeat-apple-health@latest bind` while the code is still valid" in out
+    assert "uvx vaultbeat-apple-health@latest poll" in out
     assert "uvx vaultbeat-apple-health@latest bind" in out
     assert "QR code above does not expire until someone scans it" not in out
     assert "claim countdown on your phone" not in out
@@ -920,6 +922,7 @@ def test_bind_timeout_distinguishes_pairing_code_ttl_from_qr(
     # Expired code path prints expired guidance cleanly.
     cli._print_bind_timeout("K8M-4P2", code_expires_at=cli._parse_iso_utc("2020-01-01T00:00:00Z"))
     expired_out = capsys.readouterr().out
+    assert "Binding timed out before approval arrived" in expired_out
     assert "code K8M-4P2 expired at" in expired_out
     assert expired_out.isascii()
 
@@ -1514,7 +1517,8 @@ def test_bind_clamps_uncapped_poll_timeout_checks_post_print_deadline_and_guards
     assert rc2 == 2
     assert poll_timeouts == [], "must never poll after _print_bind_cycle_output exhausted hard_deadline"
     assert will_rotates == []
-    assert "Binding timed out before approval arrived" in out2
+    assert "Wait window ended (--timeout reached), while pairing code AAA-BBB stays active" in out2
+    assert "uvx vaultbeat-apple-health@latest poll" in out2
 
     # 3. Programmatic handle_bind(timeout=0) exits before mutating config via start_binding.
     start_called = False
@@ -1659,3 +1663,39 @@ def test_client_report_bind_started_respects_timeout_override_and_fails_fast_wit
             await cloud.aclose()
 
     asyncio.run(_run())
+
+
+def test_short_timeout_banner_and_pairing_page_lead_with_poll_not_rebind(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from vaultbeat_mcp_local.pairing_page import render_pairing_html
+
+    now = datetime.now(UTC)
+    code_exp = now + timedelta(minutes=10)
+    wait_exp = now + timedelta(seconds=15)
+
+    cli._print_pairing_banner("K8M-4P2", code_expires_at=code_exp, wait_expires_at=wait_exp)
+    banner_out = capsys.readouterr().out
+    assert "code stays valid; run poll after iPhone approval" in banner_out
+    assert "re-run bind if the wait window ends" not in banner_out
+
+    deadlines = cli._format_deadlines_text(
+        pairing_code="K8M-4P2",
+        code_expires_at=code_exp,
+        wait_expires_at=wait_exp,
+        timeout_sec=15,
+        auto_rotate=False,
+    )
+    assert "Do not re-run `uvx vaultbeat-apple-health@latest bind` while the code is still valid" in deadlines
+    assert "run `uvx vaultbeat-apple-health@latest poll`" in deadlines
+
+    html_doc = render_pairing_html(
+        '{"pollID":"p1","publicKeyBase64":"k","serverName":"Local"}',
+        pairing_code="K8M-4P2",
+        code_expires_at=code_exp.isoformat().replace("+00:00", "Z"),
+        wait_expires_at=wait_exp.isoformat().replace("+00:00", "Z"),
+        auto_refresh=False,
+    )
+    assert "approve on iPhone and run poll" in html_doc

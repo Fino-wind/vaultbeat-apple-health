@@ -66,6 +66,9 @@ _CAMEL_BOUNDARY_1 = re.compile(r"(.)([A-Z][a-z]+)")
 _CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
 _VALIDATION_ERROR_RE = re.compile(r"\bvalidation errors? for\b", re.IGNORECASE)
 _QUEUE_MAX = 500
+ANONYMOUS_BIND_DISTINCT_ID = "anonymous-cli-bind"
+_BIND_CLI_STAGES = frozenset({"code_printed", "bound", "timeout", "cancelled", "failed"})
+_BIND_FAILURE_PHASES = frozenset({"startup", "start_binding", "poll", "post_bind"})
 
 # Per-call mutable slot bridging tool wrappers (including sync tools run via
 # `anyio.to_thread.run_sync`, which shares the copied ContextVar binding to the
@@ -373,6 +376,11 @@ def classify_exception_for_telemetry(error: BaseException) -> dict[str, str]:
         error_code = code_attr
     elif class_name in _EXCEPTION_ERROR_CODES:
         error_code = _EXCEPTION_ERROR_CODES[class_name]
+    elif class_name == "ConfigError" and cause is not None and type(cause).__name__ in _EXCEPTION_ERROR_CODES:
+        cause_name = type(cause).__name__
+        error_code = _EXCEPTION_ERROR_CODES[cause_name]
+        if _ERROR_TYPE.match(cause_name):
+            safe_type = cause_name
     elif isinstance(status_attr, int) and not isinstance(status_attr, bool) and 100 <= status_attr <= 599:
         error_code = f"http_{status_attr}"
     elif (
@@ -390,6 +398,108 @@ def classify_exception_for_telemetry(error: BaseException) -> dict[str, str]:
         error_code = _camel_to_snake_code(class_name)
 
     return {"error_code": error_code, "error_type": safe_type}
+
+
+def _http_post_cli(batch: list[dict[str, Any]]) -> None:
+    """Short-timeout best-effort POST for one-shot CLI lifecycle events."""
+    import httpx
+
+    debug = os.environ.get(DEBUG_ENV, "").strip().lower() not in ("", *_FALSY)
+    if debug:
+        import json
+
+        for event in batch:
+            print(f"[vaultbeat telemetry] {json.dumps(event, ensure_ascii=False)}", file=sys.stderr, flush=True)
+    response = httpx.post(POSTHOG_BATCH_URL, json={"api_key": POSTHOG_KEY, "batch": batch}, timeout=1.5)
+    if debug:
+        print(f"[vaultbeat telemetry] -> HTTP {response.status_code}", file=sys.stderr, flush=True)
+
+
+def emit_bind_cli_event(
+    stage: str,
+    *,
+    demo: bool = False,
+    is_tty: bool | None = None,
+    has_timeout_flag: bool = False,
+    no_browser: bool = False,
+    no_setup: bool = False,
+    has_pairing_code: bool | None = None,
+    windows_system_python: bool = False,
+    failure_phase: str | None = None,
+    duration_ms: float | None = None,
+    error: BaseException | None = None,
+    wait_timeout_sec: float = 0.0,
+    post: Callable[[list[dict[str, Any]]], None] | None = None,
+) -> bool:
+    """Emit a strictly anonymous, personless bind CLI lifecycle/failure event.
+
+    Honors VAULTBEAT_TELEMETRY=0, DO_NOT_TRACK, demo mode, and pytest guard.
+    Never mints a machine/install ID, never creates a PostHog person profile,
+    disables IP geolocation (`$geoip_disable: True`), never logs exception text,
+    paths, or secrets, and always dispatches on a daemon thread so slow DNS or
+    blackholed telemetry endpoints cannot breach CLI `--timeout` deadlines or
+    freeze Ctrl+C.
+    """
+    if stage not in _BIND_CLI_STAGES or telemetry_disabled_reason(demo=demo) is not None:
+        return False
+
+    tty_flag = is_tty
+    if tty_flag is None:
+        try:
+            tty_flag = bool(sys.stdout.isatty())
+        except Exception:  # noqa: BLE001
+            tty_flag = False
+
+    props: dict[str, Any] = {
+        "$process_person_profile": False,
+        "$geoip_disable": True,
+        "app": "vaultbeat-mcp",
+        "surface": "mcp_cli",
+        "$lib": "vaultbeat-mcp",
+        "mcp_package_version": __version__,
+        "os": platform.system().lower(),
+        "arch": platform.machine().lower(),
+        "stage": stage,
+        "is_tty": tty_flag,
+        "has_timeout_flag": bool(has_timeout_flag),
+        "no_browser": bool(no_browser),
+        "no_setup": bool(no_setup),
+        "windows_system_python": bool(windows_system_python),
+    }
+    if has_pairing_code is not None:
+        props["has_pairing_code"] = bool(has_pairing_code)
+    if failure_phase in _BIND_FAILURE_PHASES:
+        props["failure_phase"] = failure_phase
+    if duration_ms is not None and duration_ms >= 0:
+        props["duration_bucket"] = duration_bucket(duration_ms)
+    if error is not None:
+        props.update(classify_exception_for_telemetry(error))
+
+    event = {
+        "event": "mcp_bind_cli_event",
+        "distinct_id": ANONYMOUS_BIND_DISTINCT_ID,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "properties": props,
+    }
+    post_fn = post or _http_post_cli
+    outcome = [False]
+
+    def _run_post() -> None:
+        try:
+            post_fn([event])
+            outcome[0] = True
+        except Exception:  # noqa: BLE001
+            outcome[0] = False
+
+    try:
+        thread = threading.Thread(target=_run_post, name="vaultbeat-bind-telemetry", daemon=True)
+        thread.start()
+        if wait_timeout_sec > 0:
+            thread.join(timeout=wait_timeout_sec)
+            return outcome[0]
+        return True
+    except BaseException:  # noqa: BLE001
+        return False
 
 
 def record_tool_error(error: BaseException) -> None:

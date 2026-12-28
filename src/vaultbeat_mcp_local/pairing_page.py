@@ -444,7 +444,7 @@ def _render_timers_block(
         safe_wait_exp = html.escape(wait_expires_at, quote=True)
         cards.append(
             f'<div class="timer-card" data-expires-at="{safe_wait_exp}" '
-            'data-expired-msg="Terminal stopped waiting — re-run bind for a fresh code &amp; QR.">'
+            'data-expired-msg="Terminal stopped polling — if the code above is still valid, approve on iPhone and run poll (or re-run bind once expired).">'
             '<div class="timer-label">Terminal waits for</div>'
             '<div class="timer-value">--:--</div>'
             '<div class="timer-sub">Explicit --timeout active for this session.</div>'

@@ -3,7 +3,7 @@
     "vaultbeat-health": {
       "command": "uvx",
       "args": [
-        "vaultbeat-apple-health==0.9.6",
+        "vaultbeat-apple-health==0.9.7",
         "serve",
         "--transport",
         "stdio"

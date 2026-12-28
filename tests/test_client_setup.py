@@ -264,8 +264,8 @@ def test_cli_setup_list_dry_run_non_interactive_and_yes(
     assert "vaultbeat-health" in dry_out
     assert not (tmp_path / ".cursor" / "mcp.json").exists()
 
-    # 3. Non-interactive without --yes refuses to write
-    assert cli.main(["setup", "--client", "cursor"]) == 0
+    # 3. Non-interactive without --yes refuses to write with exit code 2 (never silent 0)
+    assert cli.main(["setup", "--client", "cursor"]) == 2
     nonint_out = capsys.readouterr().out
     assert "Non-interactive session" in nonint_out
     assert "--yes" in nonint_out
@@ -676,8 +676,8 @@ def test_cli_setup_auto_enables_windows_sac_and_preserves_signed_prefix(
         ),
     )
 
-    # Non-interactive preview must auto-pick signed system Python and keep every printed command SAC-safe.
-    assert cli.main(["setup", "--client", "cursor"]) == 0
+    # Non-interactive preview must auto-pick signed system Python, exit 2 (refusal), and keep every printed command SAC-safe.
+    assert cli.main(["setup", "--client", "cursor"]) == 2
     preview_out = capsys.readouterr().out
     assert "Smart App Control is enforced" in preview_out
     assert cli_uvx_prefix(windows_system_python=True) in preview_out
