@@ -16,7 +16,7 @@ from typing import Any
 
 from vaultbeat_mcp_local import __version__
 from vaultbeat_mcp_local.app_paths import CONNECT_SERVER, RESYNC
-from vaultbeat_mcp_local.client import VaultbeatCloudClient
+from vaultbeat_mcp_local.client import PollBindingResult, VaultbeatCloudClient
 from vaultbeat_mcp_local.client_setup import (
     SUPPORTED_CLIENT_IDS,
     ClientConfigError,
@@ -37,7 +37,7 @@ from vaultbeat_mcp_local.demo import DEMO_ENV, demo_enabled
 from vaultbeat_mcp_local.pairing_page import open_pairing_page_session, update_pairing_page
 from vaultbeat_mcp_local.service import VaultbeatLocalService
 from vaultbeat_mcp_local.store import DEFAULT_API_BASE_URL, ConfigStore
-from vaultbeat_mcp_local.telemetry import emit_bind_cli_event
+from vaultbeat_mcp_local.telemetry import emit_bind_cli_event, flush_bind_cli_events
 
 
 def _store(args: argparse.Namespace) -> ConfigStore:
@@ -633,23 +633,114 @@ def _best_effort_budget(*, hard_deadline: float | None, default_timeout: float) 
     return min(default_timeout, budget)
 
 
+def _format_pairing_code_failure_reason(reason: str | None) -> str:
+    """Plain-ASCII summary of why a 6-character pairing code could not be created."""
+    mapping = {
+        "rate_limited": "rate limited (HTTP 429)",
+        "http_429": "rate limited (HTTP 429)",
+        "pairing_session_unavailable": "service unavailable (HTTP 503)",
+        "http_503": "service unavailable (HTTP 503)",
+        "http_502": "bad gateway (HTTP 502)",
+        "http_504": "gateway timeout (HTTP 504)",
+        "http_409": "session conflict (HTTP 409)",
+        "poll_id_already_registered": "session conflict (HTTP 409)",
+        "http_404": "endpoint unavailable (HTTP 404)",
+        "not_found": "endpoint unavailable (HTTP 404)",
+        "timeout": "request timed out",
+        "proxy_error": "proxy error",
+        "connect_error": "connection failed",
+        "network_error": "network error",
+        "budget_exhausted": "timeout budget too short",
+        "invalid_response": "unexpected server response",
+        "unsupported_client": "not supported by client",
+    }
+    if not reason:
+        return "server request failed"
+    if reason in mapping:
+        return mapping[reason]
+    if reason.startswith("http_") and reason[5:].isdigit():
+        return f"HTTP {reason[5:]}"
+    return reason.replace("_", " ")
+
+
+def _credential_baseline(config: Any) -> tuple[str | None, str | None, str | None]:
+    if config is None:
+        return (None, None, None)
+    return (
+        getattr(config, "server_id", None),
+        getattr(config, "server_token", None),
+        getattr(config, "bound_at", None),
+    )
+
+
+def _check_external_bind_done(
+    service: Any,
+    expected_poll_id: str | None,
+    baseline_credentials: tuple[str | None, str | None, str | None] | None = None,
+) -> Any | None:
+    """Re-read config from disk; return `bound` only if another process wrote NEW bound creds."""
+    if not expected_poll_id or baseline_credentials is None:
+        return None
+    store = getattr(service, "store", None)
+    load_fn = getattr(store, "load", None)
+    if not callable(load_fn):
+        return None
+    try:
+        current = load_fn()
+    except Exception:  # noqa: BLE001 - never break bind on transient read diagnosis
+        return None
+    if current is None or not getattr(current, "is_bound", False):
+        return None
+    if _credential_baseline(current) == baseline_credentials:
+        return None
+    current_poll_id = getattr(current, "poll_id", None)
+    if current_poll_id is None or current_poll_id != expected_poll_id:
+        return PollBindingResult(
+            status="bound",
+            server_id=getattr(current, "server_id", None),
+            owner_user_id=getattr(current, "owner_user_id", None),
+            owner_public_key_base64=getattr(current, "owner_public_key_base64", None),
+            owner_device_id=getattr(current, "owner_device_id", None),
+            trial_ends_at=getattr(current, "trial_ends_at", None),
+        )
+    return None
+
+
+def _is_session_superseded(service: Any, expected_poll_id: str | None) -> bool:
+    """True when another `bind` replaced `config.poll_id` with a newer session (bound or unbound)."""
+    if not expected_poll_id:
+        return False
+    store = getattr(service, "store", None)
+    load_fn = getattr(store, "load", None)
+    if not callable(load_fn):
+        return False
+    try:
+        current = load_fn()
+    except Exception:  # noqa: BLE001
+        return False
+    if current is None:
+        return False
+    current_poll_id = getattr(current, "poll_id", None)
+    return current_poll_id is not None and current_poll_id != expected_poll_id
+
+
 def _request_pairing_session(
     service: Any,
     session: Any,
     *,
     hard_deadline: float | None = None,
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, str | None]:
     create_fn = getattr(service, "create_pairing_session", None)
     if not callable(create_fn):
-        return None, None
+        return None, None, "unsupported_client"
     if not getattr(session, "poll_id", None) or not getattr(session, "config", None):
-        return None, None
+        return None, None, "invalid_session"
     budget = _best_effort_budget(
         hard_deadline=hard_deadline,
         default_timeout=VaultbeatCloudClient.DEFAULT_PAIRING_SESSION_TIMEOUT_SECONDS,
     )
     if budget is None:
-        return None, None
+        return None, None, "budget_exhausted"
     try:
         if hard_deadline is not None:
             if _accepts_kwarg(create_fn, "timeout_sec"):
@@ -659,14 +750,19 @@ def _request_pairing_session(
         else:
             coro = create_fn(session)
         pairing = _run_and_close(service, coro)
-    except Exception:  # noqa: BLE001 - short code is strictly best-effort
-        return None, None
+    except Exception as exc:  # noqa: BLE001 - short code is strictly best-effort
+        name = type(exc).__name__
+        if "Timeout" in name:
+            return None, None, "timeout"
+        return None, None, "pairing_session_error"
     code = getattr(pairing, "code", None)
     if not isinstance(code, str) or not code:
-        return None, None
+        last_err = getattr(service, "last_pairing_session_error", None)
+        reason = last_err if isinstance(last_err, str) and last_err else "invalid_response"
+        return None, None, reason
     raw_expires = getattr(pairing, "expires_at", None)
     expires_at = raw_expires if isinstance(raw_expires, str) and raw_expires else None
-    return code, expires_at
+    return code, expires_at, None
 
 
 def _print_trial_status(result: Any) -> None:
@@ -869,6 +965,7 @@ def _start_binding(
     *,
     report_setup_code: bool = True,
     hard_deadline: float | None = None,
+    pairing_error_ref: list[str | None] | None = None,
 ) -> tuple[Any, str | None, str | None]:
     """Opens the pairing session, reports `--setup-code` once, and requests
     a short 6-character pairing code plus server-sourced expiration (best-effort)."""
@@ -896,9 +993,11 @@ def _start_binding(
                     else:
                         report_coro = report_fn(args.setup_code)
                     _run_and_close(service, report_coro)
-    pairing_code, code_expires_at = _request_pairing_session(
+    pairing_code, code_expires_at, pairing_error = _request_pairing_session(
         service, session, hard_deadline=hard_deadline
     )
+    if pairing_error_ref is not None:
+        pairing_error_ref[0] = pairing_error
     return session, pairing_code, code_expires_at
 
 
@@ -1525,6 +1624,7 @@ def _print_bind_cycle_output(
     no_qr: bool,
     page_path: Path | None,
     rotation_index: int,
+    pairing_code_error: str | None = None,
     windows_system_python: bool = False,
 ) -> None:
     if rotation_index > 0:
@@ -1549,6 +1649,12 @@ def _print_bind_cycle_output(
             + _tty_hint()
         )
     else:
+        if pairing_code_error:
+            print(
+                f"Note: 6-character pairing code unavailable ({_format_pairing_code_failure_reason(pairing_code_error)}); "
+                "using QR code fallback."
+            )
+            print()
         print(
             _format_qr_relay_warning(windows_system_python=windows_system_python)
             + "\n\n"
@@ -1584,13 +1690,28 @@ def _poll_bind_cycle(
     hard_deadline: float | None,
     explicit_wait_total: float | None,
     will_rotate_on_pending: bool,
+    expected_poll_id: str | None = None,
+    baseline_credentials: tuple[str | None, str | None, str | None] | None = None,
     windows_system_python: bool = False,
 ) -> Any:
+    poll_kwargs: dict[str, Any] = {
+        "timeout_sec": poll_timeout,
+        "interval_sec": args.interval,
+    }
+    if expected_poll_id is not None and _accepts_kwarg(service.poll_until_bound, "expected_poll_id"):
+        poll_kwargs["expected_poll_id"] = expected_poll_id
+    if baseline_credentials is not None and _accepts_kwarg(service.poll_until_bound, "baseline_credentials"):
+        poll_kwargs["baseline_credentials"] = baseline_credentials
     if not sys.stdout.isatty():
-        return _run_and_close(
+        result = _run_and_close(
             service,
-            service.poll_until_bound(timeout_sec=poll_timeout, interval_sec=args.interval),
+            service.poll_until_bound(**poll_kwargs),
         )
+        if result.status != "bound":
+            external = _check_external_bind_done(service, expected_poll_id, baseline_credentials)
+            if external is not None:
+                return external
+        return result
     on_tick, finish_ticker = _make_bind_live_ticker(
         code_expires_at=ticker_expires_dt,
         pairing_code=pairing_code,
@@ -1606,8 +1727,7 @@ def _poll_bind_cycle(
         result = _run_and_close(
             service,
             service.poll_until_bound(
-                timeout_sec=poll_timeout,
-                interval_sec=args.interval,
+                **poll_kwargs,
                 on_tick=tick_cb,
                 tick_interval_sec=0.18,
             ),
@@ -1615,6 +1735,10 @@ def _poll_bind_cycle(
     except BaseException:
         finish_ticker(False, cancelled=True)
         raise
+    if result.status != "bound":
+        external = _check_external_bind_done(service, expected_poll_id, baseline_credentials)
+        if external is not None:
+            result = external
     remaining_after = (hard_deadline - _monotonic()) if hard_deadline is not None else None
     still_has_time = remaining_after is None or remaining_after > 0
     can_rotate_expired = (
@@ -1658,6 +1782,9 @@ def _refresh_open_pairing_page(
         print("[warn] Could not refresh browser pairing page; use the fresh code or QR printed below.")
 
 
+_CODE_PRINTED_FLUSH_MAX_SECONDS = 0.25
+
+
 def _emit_bind_stage(
     stage: str,
     args: argparse.Namespace,
@@ -1665,23 +1792,28 @@ def _emit_bind_stage(
     *,
     win_sys_py: bool,
     has_pairing_code: bool | None = None,
+    pairing_code_error: str | None = None,
     failure_phase: str | None = None,
     error: BaseException | None = None,
     wait_timeout_sec: float = 0.0,
 ) -> None:
-    emit_bind_cli_event(
-        stage,
-        demo=bool(getattr(args, "demo", False)) or demo_enabled(),
-        has_timeout_flag=getattr(args, "timeout", None) is not None,
-        no_browser=bool(getattr(args, "no_browser", False)),
-        no_setup=bool(getattr(args, "no_setup", False)),
-        has_pairing_code=has_pairing_code,
-        windows_system_python=win_sys_py,
-        failure_phase=failure_phase,
-        duration_ms=(_monotonic() - started_mono) * 1000.0,
-        error=error,
-        wait_timeout_sec=wait_timeout_sec,
-    )
+    kwargs: dict[str, Any] = {
+        "demo": bool(getattr(args, "demo", False)) or demo_enabled(),
+        "has_timeout_flag": getattr(args, "timeout", None) is not None,
+        "no_browser": bool(getattr(args, "no_browser", False)),
+        "no_setup": bool(getattr(args, "no_setup", False)),
+        "has_pairing_code": has_pairing_code,
+        "windows_system_python": win_sys_py,
+        "failure_phase": failure_phase,
+        "duration_ms": (_monotonic() - started_mono) * 1000.0,
+        "error": error,
+        "wait_timeout_sec": wait_timeout_sec,
+    }
+    if has_pairing_code is False:
+        kwargs["pairing_code_unavailable"] = True
+        if pairing_code_error:
+            kwargs["pairing_code_reason"] = pairing_code_error
+    emit_bind_cli_event(stage, **kwargs)
 
 
 @_scoped_windows_python_mode
@@ -1690,6 +1822,9 @@ def handle_bind(args: argparse.Namespace) -> int:
     win_sys_py = False
     phase_ref = ["startup"]
     code_ref: list[bool | None] = [None]
+    pairing_error_ref: list[str | None] = [None]
+    superseded_ref = [False]
+    terminal_emitted = False
     try:
         win_sys_py, win_sys_reason, win_sac_state = _resolve_windows_python_mode(args)
         rc = _handle_bind_impl(
@@ -1700,39 +1835,54 @@ def handle_bind(args: argparse.Namespace) -> int:
             win_sac_state=win_sac_state,
             phase_ref=phase_ref,
             code_ref=code_ref,
+            pairing_error_ref=pairing_error_ref,
+            superseded_ref=superseded_ref,
         )
-        if rc == 2:
+        if rc == 0:
+            terminal_emitted = True
+        if rc == 2 and not superseded_ref[0]:
+            terminal_emitted = True
             _emit_bind_stage(
                 "timeout",
                 args,
                 started_mono,
                 win_sys_py=win_sys_py,
                 has_pairing_code=code_ref[0],
+                pairing_code_error=pairing_error_ref[0],
                 wait_timeout_sec=0.8,
             )
         return rc
     except KeyboardInterrupt:
+        terminal_emitted = True
         _emit_bind_stage(
             "cancelled",
             args,
             started_mono,
             win_sys_py=win_sys_py,
             has_pairing_code=code_ref[0],
+            pairing_code_error=pairing_error_ref[0],
             wait_timeout_sec=0.15,
         )
         raise
     except Exception as exc:
+        terminal_emitted = True
         _emit_bind_stage(
             "failed",
             args,
             started_mono,
             win_sys_py=win_sys_py,
             has_pairing_code=code_ref[0],
+            pairing_code_error=pairing_error_ref[0],
             failure_phase=phase_ref[0],
             error=exc,
             wait_timeout_sec=0.8,
         )
         raise
+    finally:
+        # Only flush `code_printed` if no terminal telemetry event already waited,
+        # so `--timeout` and Ctrl+C never stack an extra 0.25s on top of their join.
+        if not terminal_emitted:
+            flush_bind_cli_events(timeout_sec=_CODE_PRINTED_FLUSH_MAX_SECONDS)
 
 
 def _handle_bind_impl(
@@ -1744,6 +1894,8 @@ def _handle_bind_impl(
     win_sac_state: WindowsSacState | None,
     phase_ref: list[str],
     code_ref: list[bool | None],
+    pairing_error_ref: list[str | None],
+    superseded_ref: list[bool],
 ) -> int:
     service = _service(args)
     raw_timeout = getattr(args, "timeout", None)
@@ -1757,8 +1909,13 @@ def _handle_bind_impl(
 
     phase_ref[0] = "start_binding"
     session, pairing_code, raw_code_expires_at = _start_binding(
-        service, args, report_setup_code=True, hard_deadline=hard_deadline
+        service,
+        args,
+        report_setup_code=True,
+        hard_deadline=hard_deadline,
+        pairing_error_ref=pairing_error_ref,
     )
+    baseline_creds = _credential_baseline(getattr(session, "config", None))
     code_ref[0] = bool(pairing_code)
     cycle_sec, effective_expires_dt, effective_expires_iso = _resolve_cycle_window(_parse_iso_utc(raw_code_expires_at))
     server_name = str(
@@ -1784,6 +1941,15 @@ def _handle_bind_impl(
         rotation_index = 0
         consecutive_expired = 0
         while True:
+            session_poll_id = getattr(session, "poll_id", None)
+            external_pre = _check_external_bind_done(service, session_poll_id, baseline_creds)
+            if external_pre is not None:
+                result = external_pre
+                break
+            if _is_session_superseded(service, session_poll_id):
+                superseded_ref[0] = True
+                print("A newer bind session was started by another process; stopping without overwriting it.")
+                return 2
             remaining_hard = (hard_deadline - _monotonic()) if hard_deadline is not None else None
             if remaining_hard is not None and remaining_hard <= 0:
                 _print_bind_timeout(None, windows_system_python=win_sys_py)
@@ -1799,10 +1965,29 @@ def _handle_bind_impl(
                 no_qr=bool(args.no_qr),
                 page_path=page_path,
                 rotation_index=rotation_index,
+                pairing_code_error=pairing_error_ref[0],
                 windows_system_python=win_sys_py,
             )
             if rotation_index == 0:
-                _emit_bind_stage("code_printed", args, started_mono, win_sys_py=win_sys_py, has_pairing_code=bool(pairing_code))
+                if hard_deadline is None:
+                    code_printed_wait = _CODE_PRINTED_FLUSH_MAX_SECONDS
+                else:
+                    code_printed_wait = max(
+                        0.0,
+                        min(
+                            _CODE_PRINTED_FLUSH_MAX_SECONDS,
+                            (hard_deadline - _monotonic()) - _MIN_BIND_POLL_RESERVE_SECONDS,
+                        ),
+                    )
+                _emit_bind_stage(
+                    "code_printed",
+                    args,
+                    started_mono,
+                    win_sys_py=win_sys_py,
+                    has_pairing_code=bool(pairing_code),
+                    pairing_code_error=pairing_error_ref[0],
+                    wait_timeout_sec=code_printed_wait,
+                )
             phase_ref[0] = "poll"
             if hard_deadline is not None:
                 poll_remaining = hard_deadline - _monotonic()
@@ -1832,10 +2017,20 @@ def _handle_bind_impl(
                 hard_deadline=hard_deadline,
                 explicit_wait_total=float(timeout_sec) if timeout_sec is not None else None,
                 will_rotate_on_pending=not capped_by_timeout,
+                expected_poll_id=session_poll_id,
+                baseline_credentials=baseline_creds,
                 windows_system_python=win_sys_py,
             )
             if result.status == "bound":
                 break
+            external_after = _check_external_bind_done(service, session_poll_id, baseline_creds)
+            if external_after is not None:
+                result = external_after
+                break
+            if _is_session_superseded(service, session_poll_id):
+                superseded_ref[0] = True
+                print("A newer bind session was started by another process; stopping without overwriting it.")
+                return 2
             after_remaining = (hard_deadline - _monotonic()) if hard_deadline is not None else None
             if (capped_by_timeout and result.status != "expired") or (
                 after_remaining is not None and after_remaining <= 0
@@ -1855,16 +2050,37 @@ def _handle_bind_impl(
                     _print_bind_timeout(None, windows_system_python=win_sys_py)
                     return 2
                 time.sleep(_EXPIRED_ROTATE_BACKOFF_SECONDS)
+                external_post_sleep = _check_external_bind_done(service, session_poll_id, baseline_creds)
+                if external_post_sleep is not None:
+                    result = external_post_sleep
+                    break
+                if _is_session_superseded(service, session_poll_id):
+                    superseded_ref[0] = True
+                    print("A newer bind session was started by another process; stopping without overwriting it.")
+                    return 2
                 if hard_deadline is not None and (hard_deadline - _monotonic()) <= 0:
                     _print_bind_timeout(None, windows_system_python=win_sys_py)
                     return 2
             else:
                 consecutive_expired = 0
+            external_pre_rotate = _check_external_bind_done(service, session_poll_id, baseline_creds)
+            if external_pre_rotate is not None:
+                result = external_pre_rotate
+                break
+            if _is_session_superseded(service, session_poll_id):
+                superseded_ref[0] = True
+                print("A newer bind session was started by another process; stopping without overwriting it.")
+                return 2
             rotation_index += 1
             phase_ref[0] = "start_binding"
             session, pairing_code, raw_code_expires_at = _start_binding(
-                service, args, report_setup_code=False, hard_deadline=hard_deadline
+                service,
+                args,
+                report_setup_code=False,
+                hard_deadline=hard_deadline,
+                pairing_error_ref=pairing_error_ref,
             )
+            baseline_creds = _credential_baseline(getattr(session, "config", None))
             code_ref[0] = bool(pairing_code)
             cycle_sec, effective_expires_dt, effective_expires_iso = _resolve_cycle_window(_parse_iso_utc(raw_code_expires_at))
             next_remaining = (hard_deadline - _monotonic()) if hard_deadline is not None else None
@@ -1888,6 +2104,7 @@ def _handle_bind_impl(
         started_mono,
         win_sys_py=win_sys_py,
         has_pairing_code=code_ref[0],
+        pairing_code_error=pairing_error_ref[0],
         wait_timeout_sec=0.8,
     )
     phase_ref[0] = "post_bind"
@@ -2014,6 +2231,24 @@ def handle_setup(args: argparse.Namespace) -> int:
 def handle_poll(args: argparse.Namespace) -> int:
     service = _service(args)
     result = _run_and_close(service, service.poll_once())
+    if result.status == "expired":
+        win_sys_py, _ = resolve_windows_system_python()
+        next_cmd = f"{cli_uvx_prefix(windows_system_python=win_sys_py)} bind"
+        detail = (
+            "Pairing code expired before approval arrived. "
+            f"Run `{next_cmd}` to get a fresh pairing code and QR."
+        )
+        _print_json(
+            {
+                "status": result.status,
+                "server_id": result.server_id,
+                "request_id": result.request_id,
+                "detail": detail,
+                "next_command": next_cmd,
+            }
+        )
+        print(detail, file=sys.stderr)
+        return 3
     _print_json(
         {
             "status": result.status,

@@ -69,6 +69,8 @@ _QUEUE_MAX = 500
 ANONYMOUS_BIND_DISTINCT_ID = "anonymous-cli-bind"
 _BIND_CLI_STAGES = frozenset({"code_printed", "bound", "timeout", "cancelled", "failed"})
 _BIND_FAILURE_PHASES = frozenset({"startup", "start_binding", "poll", "post_bind"})
+_BIND_CLI_THREADS_LOCK = threading.Lock()
+_BIND_CLI_THREADS: list[threading.Thread] = []
 
 # Per-call mutable slot bridging tool wrappers (including sync tools run via
 # `anyio.to_thread.run_sync`, which shares the copied ContextVar binding to the
@@ -415,6 +417,23 @@ def _http_post_cli(batch: list[dict[str, Any]]) -> None:
         print(f"[vaultbeat telemetry] -> HTTP {response.status_code}", file=sys.stderr, flush=True)
 
 
+def flush_bind_cli_events(timeout_sec: float = 0.25) -> None:
+    """Wait briefly (up to *timeout_sec*) for any in-flight CLI bind telemetry threads."""
+    if timeout_sec <= 0:
+        return
+    deadline = time.monotonic() + timeout_sec
+    with _BIND_CLI_THREADS_LOCK:
+        active = [t for t in _BIND_CLI_THREADS if t.is_alive()]
+        _BIND_CLI_THREADS[:] = active
+    for thread in active:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(timeout=remaining)
+    with _BIND_CLI_THREADS_LOCK:
+        _BIND_CLI_THREADS[:] = [t for t in _BIND_CLI_THREADS if t.is_alive()]
+
+
 def emit_bind_cli_event(
     stage: str,
     *,
@@ -424,6 +443,8 @@ def emit_bind_cli_event(
     no_browser: bool = False,
     no_setup: bool = False,
     has_pairing_code: bool | None = None,
+    pairing_code_unavailable: bool | None = None,
+    pairing_code_reason: str | None = None,
     windows_system_python: bool = False,
     failure_phase: str | None = None,
     duration_ms: float | None = None,
@@ -468,6 +489,10 @@ def emit_bind_cli_event(
     }
     if has_pairing_code is not None:
         props["has_pairing_code"] = bool(has_pairing_code)
+    if pairing_code_unavailable is not None:
+        props["pairing_code_unavailable"] = bool(pairing_code_unavailable)
+    if isinstance(pairing_code_reason, str) and _ERROR_CODE.match(pairing_code_reason):
+        props["pairing_code_reason"] = pairing_code_reason
     if failure_phase in _BIND_FAILURE_PHASES:
         props["failure_phase"] = failure_phase
     if duration_ms is not None and duration_ms >= 0:
@@ -493,6 +518,9 @@ def emit_bind_cli_event(
 
     try:
         thread = threading.Thread(target=_run_post, name="vaultbeat-bind-telemetry", daemon=True)
+        with _BIND_CLI_THREADS_LOCK:
+            _BIND_CLI_THREADS[:] = [t for t in _BIND_CLI_THREADS if t.is_alive()]
+            _BIND_CLI_THREADS.append(thread)
         thread.start()
         if wait_timeout_sec > 0:
             thread.join(timeout=wait_timeout_sec)

@@ -6,7 +6,8 @@ import math
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import quote
 
@@ -232,6 +233,9 @@ class PollBindingResult:
     trial_pending_first_read: bool = False
     # Server-supplied trial duration in days (never hardcoded client-side).
     trial_days: int | None = None
+    # Optional UTC ISO8601 timestamp parsed from HTTP `Date` header for
+    # clock-skew-safe expiry checks against persisted server TTLs.
+    server_now: str | None = None
     request_id: str | None = None
 
 
@@ -272,7 +276,9 @@ KNOWN_ERROR_CODES = frozenset({
     "not_active", "not_found", "owner_mismatch", "pairing_session_unavailable",
     "payload_too_large", "poll_id_already_registered", "rate_limited",
     "relationship_conflict", "rpc_failed", "signature_invalid",
-    "too_many_blob_ids", "too_many_items", "trial_expired", "unauthorized",
+    "sync_rate_limited",
+    "too_many_blob_ids", "too_many_items", "too_many_concurrent_requests",
+    "trial_expired", "unauthorized",
     "unsupported_metric_type", "upsert_failed", "weight_needs_apple_health", "write_conflict",
     "xmin_unavailable", "xmin_unparseable",
 })
@@ -708,10 +714,31 @@ class VaultbeatCloudClient:
             request_id=server_token(payload.get("request_id"), _REQUEST_ID),
         )
 
-    async def poll_binding(self, poll_id: str) -> PollBindingResult:
+    async def poll_binding(
+        self,
+        poll_id: str,
+        *,
+        timeout_override: float | None = None,
+    ) -> PollBindingResult:
+        effective_timeout: float | None = None
+        if timeout_override is not None and not math.isnan(timeout_override):
+            effective_timeout = min(self.timeout, max(1.0, float(timeout_override)))
         response = await self._request(
-            "POST", "/mcp-poll-binding", params={"pollID": poll_id}
+            "POST",
+            "/mcp-poll-binding",
+            params={"pollID": poll_id},
+            timeout_override=effective_timeout,
         )
+        server_now: str | None = None
+        raw_date = response.headers.get("date")
+        if raw_date:
+            try:
+                parsed_date = parsedate_to_datetime(raw_date)
+                if parsed_date.tzinfo is None:
+                    parsed_date = parsed_date.replace(tzinfo=UTC)
+                server_now = parsed_date.astimezone(UTC).isoformat().replace("+00:00", "Z")
+            except (TypeError, ValueError, IndexError, OverflowError):
+                server_now = None
         payload = self._decode_response(response)
         # One of the statuses `mcp-poll-binding` sends; the CLI prints it.
         raw_status = payload.get("status", "pending")
@@ -729,6 +756,7 @@ class VaultbeatCloudClient:
             trial_ends_at=server_token(payload.get("trialEndsAt"), _ISO_TIMESTAMP),
             trial_pending_first_read=payload.get("trialPendingFirstRead") is True,
             trial_days=sanitize_positive_days(payload.get("trialDays")),
+            server_now=server_now,
             request_id=server_token(payload.get("request_id"), _REQUEST_ID),
         )
 
@@ -1243,7 +1271,10 @@ class VaultbeatCloudClient:
         try:
             payload = response.json()
         except ValueError as error:
-            raise VaultbeatCloudError(f"Cloud returned non-JSON response: HTTP {response.status_code}") from error
+            raise VaultbeatCloudError(
+                f"Cloud returned non-JSON response: HTTP {response.status_code}",
+                status_code=response.status_code,
+            ) from error
 
         if response.status_code >= 400:
             raw_code = payload.get("error") if isinstance(payload, dict) else None

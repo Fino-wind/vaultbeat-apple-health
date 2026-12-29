@@ -113,6 +113,10 @@ class LocalServerConfig:
     # rule on every request, this field only lets status/doctor say what was
     # known at pairing instead of nothing at all (vb-016).
     trial_ends_at: str | None = None
+    # Server-issued ISO8601 expiry for the active `poll_id`'s 6-character
+    # pairing code (never computed from a hardcoded client-side TTL). Cleared
+    # on `start_binding`, `bound`, and `expired`.
+    pairing_code_expires_at: str | None = None
     created_at: str | None = None
     updated_at: str | None = None
     bound_at: str | None = None
@@ -539,6 +543,24 @@ class ConfigStore:
     def __init__(self, path: Path | None = None):
         self.path = path or default_config_path()
 
+    def _migrate_legacy_plaintext_key(self, raw: dict[str, Any]) -> None:
+        # Older configs stored the private key as plaintext JSON.  Detect that,
+        # move it to the Keychain, then rewrite the JSON file without the key.
+        legacy_key = str(raw.get("private_key_base64", "")).strip()
+        if not legacy_key:
+            return
+        logger.info(
+            "Migrating plaintext private_key_base64 from %s to Keychain", self.path
+        )
+        _keychain_store(self.path, legacy_key)
+        del raw["private_key_base64"]
+        # Preserve the existing updated_at; we only strip the key field.
+        write_secret_file(
+            self.path,
+            json.dumps(raw, indent=2, sort_keys=True) + "\n",
+            harden_parent=True,
+        )
+
     def load(self) -> LocalServerConfig | None:
         if not self.path.exists():
             return None
@@ -548,23 +570,7 @@ class ConfigStore:
         except json.JSONDecodeError as error:
             raise ConfigError(f"Invalid config JSON at {self.path}") from error
 
-        # --- legacy migration -------------------------------------------------
-        # Older configs stored the private key as plaintext JSON.  Detect that,
-        # move it to the Keychain, then rewrite the JSON file without the key.
-        legacy_key = str(raw.get("private_key_base64", "")).strip()
-        if legacy_key:
-            logger.info(
-                "Migrating plaintext private_key_base64 from %s to Keychain", self.path
-            )
-            _keychain_store(self.path, legacy_key)
-            del raw["private_key_base64"]
-            # Preserve the existing updated_at; we only strip the key field.
-            write_secret_file(
-                self.path,
-                json.dumps(raw, indent=2, sort_keys=True) + "\n",
-                harden_parent=True,
-            )
-        # ----------------------------------------------------------------------
+        self._migrate_legacy_plaintext_key(raw)
 
         private_key_base64 = _keychain_load(self.path) or ""
         if not private_key_base64:
@@ -648,6 +654,7 @@ class ConfigStore:
             owner_public_key_base64=raw.get("owner_public_key_base64"),
             owner_device_id=raw.get("owner_device_id"),
             trial_ends_at=raw.get("trial_ends_at"),
+            pairing_code_expires_at=raw.get("pairing_code_expires_at"),
             created_at=raw.get("created_at"),
             updated_at=raw.get("updated_at"),
             bound_at=raw.get("bound_at"),

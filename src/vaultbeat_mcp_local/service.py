@@ -51,6 +51,7 @@ from vaultbeat_mcp_local.cache import (
 from vaultbeat_mcp_local.client import (
     _ISO_TIMESTAMP,
     _REQUEST_ID,
+    KNOWN_ERROR_CODES,
     PairingSessionCode,
     PollBindingResult,
     VaultbeatBlobOwnerConflictError,
@@ -6148,6 +6149,9 @@ class VaultbeatLocalService:
         # syncs (e.g. 12x in `series_overview`) otherwise churn Keychain reads
         # and atomic config.json rewrites back to back.
         self._last_sync_at_written_monotonic: float | None = None
+        # Safe identifier explaining why the last `create_pairing_session` fell
+        # back to QR-only mode (never raw exception text or server prose).
+        self._last_pairing_session_error: str | None = None
 
     _LAST_SYNC_AT_DEBOUNCE_SECONDS: ClassVar[float] = 60.0
 
@@ -6331,6 +6335,7 @@ class VaultbeatLocalService:
             server_name=server_name.strip() or config.server_name,
             api_base_url=api_base_url.rstrip("/") or config.api_base_url,
             poll_id=poll_id,
+            pairing_code_expires_at=None,
         )
         qr_payload = {
             "pollID": poll_id,
@@ -6346,6 +6351,118 @@ class VaultbeatLocalService:
 
     DEFAULT_BIND_STARTED_TIMEOUT_SECONDS = 3.0
 
+    @staticmethod
+    def _parse_utc_timestamp(raw: str | None) -> datetime | None:
+        if not raw or not isinstance(raw, str):
+            return None
+        normalized = raw.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(normalized)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC)
+
+    @staticmethod
+    def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters.values()
+        except (TypeError, ValueError):
+            return False
+        return any(
+            p.kind is inspect.Parameter.VAR_KEYWORD
+            or (
+                p.name == kwarg_name
+                and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            )
+            for p in params
+        )
+
+    @staticmethod
+    def _classify_pairing_session_error(error: BaseException) -> str:
+        """Return a safe, privacy-free identifier for a short-code creation failure."""
+        if isinstance(error, VaultbeatCloudError):
+            if isinstance(error.code, str) and error.code in KNOWN_ERROR_CODES:
+                return error.code
+            if (
+                isinstance(error.status_code, int)
+                and not isinstance(error.status_code, bool)
+                and 100 <= error.status_code <= 599
+            ):
+                return f"http_{error.status_code}"
+            cause = getattr(error, "__cause__", None)
+            if cause is not None:
+                cause_name = type(cause).__name__
+                if "Timeout" in cause_name:
+                    return "timeout"
+                if cause_name == "ProxyError":
+                    return "proxy_error"
+                if cause_name == "ConnectError":
+                    return "connect_error"
+                return "network_error"
+            return "cloud_error"
+        name = type(error).__name__
+        if "Timeout" in name:
+            return "timeout"
+        if name == "ProxyError":
+            return "proxy_error"
+        if name == "ConnectError":
+            return "connect_error"
+        if name in {"ReadError", "RemoteProtocolError", "NetworkError"}:
+            return "network_error"
+        return "pairing_session_error"
+
+    @property
+    def last_pairing_session_error(self) -> str | None:
+        return self._last_pairing_session_error
+
+    @staticmethod
+    def _credential_baseline(
+        config: LocalServerConfig | None,
+    ) -> tuple[str | None, str | None, str | None]:
+        if config is None:
+            return (None, None, None)
+        return (
+            getattr(config, "server_id", None),
+            getattr(config, "server_token", None),
+            getattr(config, "bound_at", None),
+        )
+
+    def _external_bind_result(
+        self,
+        expected_poll_id: str | None,
+        *,
+        baseline_credentials: tuple[str | None, str | None, str | None] | None = None,
+    ) -> PollBindingResult | None:
+        """Return a synthetic `bound` result only if another process wrote NEW bound credentials.
+
+        Invariant 54(a) keeps existing bound credentials intact during `start_binding`,
+        so `is_bound` alone (without comparing against the start-of-bind baseline)
+        cannot distinguish a newly completed external bind from the old credentials.
+        """
+        if expected_poll_id is None:
+            return None
+        current = self.store.load()
+        if current is None or not current.is_bound:
+            return None
+        if baseline_credentials is None:
+            return None
+        if self._credential_baseline(current) == baseline_credentials:
+            return None
+        if current.poll_id is None or current.poll_id != expected_poll_id:
+            return PollBindingResult(
+                status="bound",
+                server_id=current.server_id,
+                owner_user_id=current.owner_user_id,
+                owner_public_key_base64=current.owner_public_key_base64,
+                owner_device_id=current.owner_device_id,
+                trial_ends_at=current.trial_ends_at,
+            )
+        return None
+
     async def create_pairing_session(
         self,
         session: BindingSession,
@@ -6356,14 +6473,18 @@ class VaultbeatLocalService:
 
         Bounded by `timeout_sec` (default 10.0 s). Any failure (404 on an older
         backend, 5xx, timeout, offline, or test double without the method)
-        returns `None` so `bind` degrades cleanly to QR + JSON polling.
+        returns `None` so `bind` degrades cleanly to QR + JSON polling, while
+        recording a safe reason code in `last_pairing_session_error`.
         """
+        self._last_pairing_session_error = None
         if math.isnan(timeout_sec) or timeout_sec <= 0:
+            self._last_pairing_session_error = "budget_exhausted"
             return None
         try:
             client = self._client(session.config)
             create_fn = getattr(client, "create_pairing_session", None)
             if not callable(create_fn):
+                self._last_pairing_session_error = "unsupported_client"
                 return None
             result = await asyncio.wait_for(
                 create_fn(
@@ -6374,9 +6495,22 @@ class VaultbeatLocalService:
                 ),
                 timeout=timeout_sec,
             )
-            return result if isinstance(result, PairingSessionCode) else None
+            if not isinstance(result, PairingSessionCode):
+                self._last_pairing_session_error = "invalid_response"
+                return None
+            if result.expires_at:
+                with contextlib.suppress(Exception):
+                    current = self.store.load()
+                    if current is not None and current.poll_id == session.poll_id:
+                        self.store.update(pairing_code_expires_at=result.expires_at)
+            return result
         except Exception as error:  # noqa: BLE001 - short code is strictly best-effort
-            _LOG.debug("pairing session code request degraded: %s", type(error).__name__)
+            self._last_pairing_session_error = self._classify_pairing_session_error(error)
+            _LOG.debug(
+                "pairing session code request degraded: %s (%s)",
+                type(error).__name__,
+                self._last_pairing_session_error,
+            )
             return None
 
     async def report_bind_started(
@@ -6444,15 +6578,54 @@ class VaultbeatLocalService:
             return False
         return True
 
-    async def poll_once(self) -> PollBindingResult:
+    async def poll_once(
+        self,
+        *,
+        expected_poll_id: str | None = None,
+        baseline_credentials: tuple[str | None, str | None, str | None] | None = None,
+        timeout_sec: float | None = None,
+    ) -> PollBindingResult:
+        if expected_poll_id is not None:
+            external = self._external_bind_result(
+                expected_poll_id, baseline_credentials=baseline_credentials
+            )
+            if external is not None:
+                return external
         config = self.store.load()
         if not config or not config.poll_id:
+            if expected_poll_id is not None:
+                return PollBindingResult(status="expired")
             raise RuntimeError(
                 f"No active binding session; run `{active_cli_command('bind')}`, which "
                 "starts one and waits for the scan."
             )
+        effective_baseline = (
+            baseline_credentials
+            if baseline_credentials is not None
+            else self._credential_baseline(config)
+        )
+        if expected_poll_id is not None and config.poll_id != expected_poll_id:
+            external = self._external_bind_result(
+                expected_poll_id, baseline_credentials=effective_baseline
+            )
+            if external is not None:
+                return external
+            return PollBindingResult(status="expired")
 
-        result = await self._client(config).poll_binding(config.poll_id)
+        poll_fn: Any = self._client(config).poll_binding
+        result: PollBindingResult
+        if timeout_sec is not None:
+            bounded = min(VaultbeatCloudClient.DEFAULT_TIMEOUT_SECONDS, float(timeout_sec))
+            if math.isnan(bounded) or bounded <= 0:
+                raise TimeoutError("Polling timeout budget exhausted")
+            if self._accepts_kwarg(poll_fn, "timeout_override"):
+                coro = poll_fn(config.poll_id, timeout_override=bounded)
+            else:
+                coro = poll_fn(config.poll_id)
+            result = await asyncio.wait_for(coro, timeout=bounded)
+        else:
+            result = await poll_fn(config.poll_id)
+
         if result.status == "bound":
             if not result.server_id or not result.server_token:
                 raise RuntimeError("Cloud returned bound without server credentials")
@@ -6474,6 +6647,7 @@ class VaultbeatLocalService:
                 # server enforces the real entitlement on every request.
                 trial_ends_at=result.trial_ends_at,
                 poll_id=None,
+                pairing_code_expires_at=None,
                 bound_at=now_iso(),
                 # A different identity's sync history says nothing about this
                 # one; the same identity's still does.
@@ -6487,6 +6661,42 @@ class VaultbeatLocalService:
                 # (what the planned upsert makes the normal outcome) keeps its
                 # cache: same key, same private key, same records.
                 self.cache.clear()
+            return result
+
+        # If another process (`poll`) consumed the pending row while our HTTP
+        # request was in flight, the server returns `pending` (or `expired`).
+        # Re-read disk before returning or clearing `poll_id` so we never
+        # overwrite a working token or trigger a stale rotation.
+        if expected_poll_id is not None:
+            external = self._external_bind_result(
+                expected_poll_id, baseline_credentials=effective_baseline
+            )
+            if external is not None:
+                return external
+
+        expired_locally = False
+        if result.status == "pending" and config.pairing_code_expires_at:
+            expires_dt = self._parse_utc_timestamp(config.pairing_code_expires_at)
+            if expires_dt is not None:
+                now_dt = self._parse_utc_timestamp(result.server_now) or datetime.now(UTC)
+                if now_dt >= expires_dt:
+                    expired_locally = True
+                    result = PollBindingResult(
+                        status="expired",
+                        server_now=result.server_now,
+                        request_id=result.request_id,
+                    )
+
+        if result.status == "expired" or expired_locally:
+            latest = self.store.load()
+            if latest is not None and latest.poll_id == config.poll_id:
+                self.store.update(poll_id=None, pairing_code_expires_at=None)
+            elif expected_poll_id is not None:
+                external = self._external_bind_result(
+                    expected_poll_id, baseline_credentials=effective_baseline
+                )
+                if external is not None:
+                    return external
         return result
 
     #: Consecutive failed polls tolerated before giving up. Five ≈ 35s of an
@@ -6502,6 +6712,8 @@ class VaultbeatLocalService:
         interval_sec: float = 7.0,
         on_tick: Callable[[float | None], None] | None = None,
         tick_interval_sec: float = 0.5,
+        expected_poll_id: str | None = None,
+        baseline_credentials: tuple[str | None, str | None, str | None] | None = None,
     ) -> PollBindingResult:
         """Poll until bound, surviving the blips this link actually has.
 
@@ -6536,14 +6748,71 @@ class VaultbeatLocalService:
             if timeout_sec is not None
             else None
         )
+        active_poll_id = expected_poll_id
+        initial_cfg = self.store.load()
+        if active_poll_id is None:
+            active_poll_id = initial_cfg.poll_id if initial_cfg is not None else None
+        baseline = (
+            baseline_credentials
+            if baseline_credentials is not None
+            else self._credential_baseline(initial_cfg)
+        )
         consecutive_failures = 0
         last_error: Exception | None = None
         last_result: PollBindingResult | None = None
+        attempted_poll = False
 
         while True:
+            if active_poll_id is not None:
+                external = self._external_bind_result(
+                    active_poll_id, baseline_credentials=baseline
+                )
+                if external is not None:
+                    return external
+                current_cfg = self.store.load()
+                if (
+                    current_cfg is not None
+                    and current_cfg.poll_id is not None
+                    and current_cfg.poll_id != active_poll_id
+                ):
+                    return PollBindingResult(status="expired")
+            remaining_budget = (
+                (deadline - asyncio.get_running_loop().time())
+                if deadline is not None
+                else None
+            )
+            if attempted_poll and remaining_budget is not None and remaining_budget <= 0:
+                if on_tick is not None:
+                    on_tick(0.0)
+                if last_result is not None:
+                    return last_result
+                raise last_error or RuntimeError(
+                    "Binding timed out without a single successful poll"
+                )
+            call_timeout = (
+                min(VaultbeatCloudClient.DEFAULT_TIMEOUT_SECONDS, remaining_budget)
+                if remaining_budget is not None and remaining_budget > 0
+                else None
+            )
+            attempted_poll = True
             try:
-                result = await self.poll_once()
-            except (httpx.TransportError, VaultbeatCloudError) as error:
+                poll_once_fn: Any = self.poll_once
+                poll_kwargs: dict[str, Any] = {}
+                if active_poll_id is not None and self._accepts_kwarg(poll_once_fn, "expected_poll_id"):
+                    poll_kwargs["expected_poll_id"] = active_poll_id
+                if self._accepts_kwarg(poll_once_fn, "baseline_credentials"):
+                    poll_kwargs["baseline_credentials"] = baseline
+                if call_timeout is not None and self._accepts_kwarg(poll_once_fn, "timeout_sec"):
+                    poll_kwargs["timeout_sec"] = call_timeout
+                result: PollBindingResult = await poll_once_fn(**poll_kwargs)
+            except RuntimeError:
+                external = self._external_bind_result(
+                    active_poll_id, baseline_credentials=baseline
+                )
+                if external is not None:
+                    return external
+                raise
+            except (httpx.TransportError, VaultbeatCloudError, TimeoutError) as error:
                 consecutive_failures += 1
                 last_error = error
                 _LOG.warning(
